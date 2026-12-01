@@ -1,12 +1,11 @@
 <script setup lang="ts">
 import { Bell, ChartColumn, CodeXml, LogOut, Server, ShieldCheck, User } from "@lucide/vue";
 import { type Component, computed, markRaw } from "vue";
-import { useRoute, useRouter } from "vue-router";
+import { useRouter } from "vue-router";
 import NavItem from "../../components/ui/NavItem.vue";
 import { useInstanceAdmin } from "../../composables";
 import { useAuthStore } from "../../stores";
 
-const route = useRoute();
 const router = useRouter();
 const authStore = useAuthStore();
 
@@ -29,8 +28,6 @@ function handleLogout() {
   authStore.logout();
   void router.push("/login");
 }
-
-const current = computed(() => items.find((i) => route.path.startsWith(i.to)));
 </script>
 
 <template>
@@ -56,12 +53,6 @@ const current = computed(() => items.find((i) => route.path.startsWith(i.to)));
       </div>
     </nav>
     <div class="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div
-        v-if="current"
-        class="border-b border-gray-200 bg-white px-4 py-3 dark:border-gray-700 dark:bg-gray-800 lg:hidden"
-      >
-        <h2 class="text-lg font-bold text-ink">{{ current.label }}</h2>
-      </div>
       <div class="flex-1 overflow-y-auto px-4 py-6 sm:px-6 lg:px-8">
         <router-view />
       </div>

@@ -83,6 +83,25 @@ describe("useMentionSuggest @ 检测与过滤", () => {
     ta.value = stubTextarea("@", 1);
     sug.handleInput(inputEvent("@")); // 新 @ 会话再拉
     await vi.waitFor(() => expect(apiGetMock).toHaveBeenCalledTimes(4));
+
+    // 同会话内输入 @a 再退格回 @ 不应重复发请求
+    ta.value = stubTextarea("@a", 2);
+    sug.handleInput(inputEvent("@a"));
+    ta.value = stubTextarea("@", 1);
+    sug.handleInput(inputEvent("@"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(apiGetMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("API 全部失败或返回空列表时，不注入硬编码假候选", async () => {
+    apiGetMock.mockRejectedValue(new Error("network down"));
+    const ta = ref(stubTextarea("@", 1));
+    const sug = useMentionSuggest(ta);
+
+    sug.handleInput(inputEvent("@"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sug.filtered.value).toEqual([]);
+    expect(sug.visible.value).toBe(false);
   });
 });
 

@@ -543,3 +543,39 @@ describe("登出清盘联动（#19）", () => {
     expect(store.messagesByTarget).toEqual({});
   });
 });
+
+describe("线程实时联动（replyCount 递增与 lastMutation）", () => {
+  it("receiveThreadReply 传父频道与 threadId 时，自动递增父消息 replyCount 且重复 id 不重复加", () => {
+    const store = useMessageStore();
+    const parent = { ...msg("#general", 1), id: "abcd1234-full-uuid", replyCount: 1 } as any;
+    store.receiveMessage(parent);
+
+    const r1 = { ...msg("#general", 2), id: "r1" };
+    store.receiveThreadReply("general:abcd1234", r1, "#general", "abcd1234");
+    expect((store.messagesByTarget["#general"][0] as any).replyCount).toBe(2);
+
+    // 重复投递同一回复 id → 去重，不二次自增
+    store.receiveThreadReply("general:abcd1234", r1, "#general", "abcd1234");
+    expect((store.messagesByTarget["#general"][0] as any).replyCount).toBe(2);
+  });
+
+  it("applyMessageUpdate / applyMessageDelete 记录 lastMutation 供 ThreadView 同步", () => {
+    const store = useMessageStore();
+    store.receiveMessage(msg("#general", 1));
+
+    store.applyMessageUpdate("m-1", "updated", "2026-11-30T10:00:00.000Z");
+    expect(store.lastMutation).toMatchObject({
+      kind: "update",
+      id: "m-1",
+      content: "updated",
+      editedAt: "2026-11-30T10:00:00.000Z",
+    });
+
+    store.applyMessageDelete("m-1", { remove: false });
+    expect(store.lastMutation).toMatchObject({
+      kind: "delete",
+      id: "m-1",
+      remove: false,
+    });
+  });
+});

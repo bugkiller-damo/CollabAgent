@@ -475,6 +475,21 @@ describe("agent 消息面：server / channel-members / reactions / search", () =
     const nf = await api(`/internal/agent/${agentId}/search?q=x&channel=zz_no_such_ch`, { cookie: owner.cookie });
     expect(nf.status).toBe(404);
   });
+
+  it("search：中文子串部分命中（ILIKE 语义）", async () => {
+    const marker = "zzcjk" + Date.now().toString(36);
+    await api(`/internal/agent/${agentId}/send`, {
+      method: "POST",
+      cookie: owner.cookie,
+      csrf: owner.csrf,
+      body: { target: `#${CH}`, content: `${marker}这个我做不到` },
+    });
+    const r = await api(`/internal/agent/${agentId}/search?q=${encodeURIComponent(`${marker}这个我`)}&channel=${CH}`, {
+      cookie: owner.cookie,
+    });
+    expect(r.status).toBe(200);
+    expect(r.data.results.some((m: any) => m.content.includes(marker))).toBe(true);
+  });
 });
 
 describe("agent 消息面：upload", () => {

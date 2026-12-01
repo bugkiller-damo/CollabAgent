@@ -5,6 +5,7 @@ import { appendEvent } from "../lib/audit.js";
 import { cleanChannelName, resolveChannel } from "../lib/channel.js";
 import { dmOtherMembers, isDmTarget, type Party, resolveDmTarget } from "../lib/dm.js";
 import { computeTriageAgents } from "../lib/manager-triage.js";
+import { buildContentMatch } from "../lib/message-search.js";
 import { inc } from "../lib/metrics.js";
 import { createNotification } from "../lib/notifications.js";
 import { isMachineOnline, isUserScopeOnline } from "../lib/presence.js";
@@ -36,6 +37,11 @@ export async function messageRoutes(app: FastifyInstance) {
       }
     }
     return Array.from(names);
+  }
+
+  // PG ARE 元字符转义（scope=mentions 的 @handle 正则用）
+  function escapeRegex(s: string): string {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
   // 检测文本是否 @了某个名字：子串匹配 "@name"，且名字后不能紧跟字母/数字/下划线/中文
@@ -563,27 +569,72 @@ export async function messageRoutes(app: FastifyInstance) {
     return { messages: rows, hasMore: result.rows.length >= lim };
   });
 
-  app.get("/search", { preHandler: [app.authenticate] }, async (req) => {
-    const { q } = req.query as Record<string, string | undefined>;
+  app.get("/search", { preHandler: [app.authenticate] }, async (req, reply) => {
+    const { q, senderId, senderType, scope, channelId, since } = req.query as Record<string, string | undefined>;
     const userId = req.user.sub;
     const tenant = await resolveTenant(app, req);
-    // 仅搜调用方可见的频道：公开频道，或其为成员的私有/DM 频道
-    // content_tsv 是 stored 生成列（migration 008），GIN 索引命中，不再现算 to_tsvector
-    // O3：搜索限定在当前租户 server（显式租户或单租户默认 server）——不跨社区漏数据
-    const params: unknown[] = [q || "", 20, userId];
-    let serverFilter = "";
-    if (tenant.serverId) {
-      params.push(tenant.serverId);
-      serverFilter = ` AND m.server_id = $${params.length}`;
+
+    // ---- 筛选参数校验（全部单选；非法值 400）----
+    if ((senderId === undefined) !== (senderType === undefined)) {
+      return reply.status(400).send({ error: "invalid sender" });
     }
+    if (senderId !== undefined && (!UUID_RE.test(senderId) || (senderType !== "human" && senderType !== "agent"))) {
+      return reply.status(400).send({ error: "invalid sender" });
+    }
+    if (scope !== undefined && scope !== "mentions" && scope !== "human" && scope !== "agent") {
+      return reply.status(400).send({ error: "invalid scope" });
+    }
+    if (channelId !== undefined && !UUID_RE.test(channelId)) {
+      return reply.status(400).send({ error: "invalid channelId" });
+    }
+    if (since !== undefined && Number.isNaN(Date.parse(since))) {
+      return reply.status(400).send({ error: "invalid since" });
+    }
+
+    // 仅搜调用方可见的频道：公开频道，或其为成员的私有/DM 频道
+    // 关键词走 ILIKE 子串（'simple' 分词不切 CJK，子串查询须 ILIKE）；
+    // 多词 AND，由 migration 036 的 pg_trgm GIN 索引 idx_messages_content_trgm 加速。
+    // 关键词可选——无关键词时须至少一个筛选器命中，否则短路空结果（与纯空白 q 同形态）
+    // O3：搜索限定在当前租户 server（显式租户或单租户默认 server）——不跨社区漏数据
+    const match = buildContentMatch(q, 1);
+    const hasFilters = senderId !== undefined || scope !== undefined || channelId !== undefined || since !== undefined;
+    if (!match && !hasFilters) return { results: [], total: 0 };
+
+    const params: unknown[] = match ? [...match.params] : [];
+    const add = (v: unknown) => `$${params.push(v)}`;
+    const conditions: string[] = [];
+    if (match) conditions.push(match.clause);
+    if (senderId !== undefined) {
+      conditions.push(`m.sender_id::text = ${add(senderId)} AND m.sender_type = ${add(senderType)}`);
+    }
+    if (scope === "human" || scope === "agent") {
+      conditions.push(`m.sender_type = ${add(scope)}`);
+    } else if (scope === "mentions") {
+      // @我：与 contentMentions 同口径——@handle 后不得紧跟字母/数字/下划线
+      const h = await app.pg.query<{ handle: string }>("SELECT handle FROM users WHERE id = $1", [userId]);
+      const handle = h.rows[0]?.handle;
+      if (!handle) return { results: [], total: 0 };
+      conditions.push(`m.content ~* ${add(`@${escapeRegex(handle)}([^[:alnum:]_]|$)`)}`);
+    }
+    if (channelId !== undefined) conditions.push(`m.channel_id = ${add(channelId)}`);
+    if (since !== undefined) conditions.push(`m.created_at >= ${add(since)}::timestamptz`);
+
+    const userRef = add(userId);
+    let serverFilter = "";
+    if (tenant.serverId) serverFilter = ` AND m.server_id = ${add(tenant.serverId)}`;
+    const limitRef = add(50);
+
     const result = await app.pg.query(
-      `SELECT m.id, m.content, '#' || c.name as "channelId", m.seq, m.created_at as "time", m.sender_id as "senderId", m.sender_type as "senderType"
+      `SELECT m.id, m.content, '#' || c.name as "channelId", m.seq, m.created_at as "time", m.sender_id as "senderId", m.sender_type as "senderType",
+              COALESCE(su.display_name, su.handle, sa.display_name, sa.name) as "senderName"
          FROM messages m
          JOIN channels c ON c.id = m.channel_id
-         LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.member_id::text = $3 AND cm.member_type = 'human'
-        WHERE m.content_tsv @@ plainto_tsquery('simple', $1)
-          AND (c.type NOT IN ('private','dm') OR cm.member_id IS NOT NULL)${serverFilter}
-        ORDER BY m.created_at DESC LIMIT $2`,
+         LEFT JOIN users su ON m.sender_type = 'human' AND su.id = m.sender_id
+         LEFT JOIN agents sa ON m.sender_type = 'agent' AND sa.id = m.sender_id
+         LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.member_id::text = ${userRef} AND cm.member_type = 'human'
+        WHERE (c.type NOT IN ('private','dm') OR cm.member_id IS NOT NULL)
+          AND ${conditions.join(" AND ")}${serverFilter}
+        ORDER BY m.created_at DESC LIMIT ${limitRef}`,
       params,
     );
     return { results: result.rows, total: result.rows.length };

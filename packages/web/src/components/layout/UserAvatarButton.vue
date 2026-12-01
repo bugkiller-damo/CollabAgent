@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { Check, Link2, Plus, X } from "@lucide/vue";
+import { Check, Link2, Plus } from "@lucide/vue";
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { channelPath } from "../../lib/nav";
 import { type ServerItem, useAuthStore, useChannelStore, useServerStore, useUiStore } from "../../stores";
 import Avatar from "../ui/Avatar.vue";
 import Tooltip from "../ui/Tooltip.vue";
+import AddServerModal from "./AddServerModal.vue";
 
 /**
  * 左下角头像 = 服务器管理二级菜单入口（guild 化 IA 收敛：撤销独立 server 列）。
@@ -143,80 +144,14 @@ async function joinDiscoverable(s: { id: string; name: string }) {
   }
 }
 
-// ---- 创建 / 加入（沿用原 ServerRail 弹窗，tab 由菜单动作预选）----
+// ---- 创建 / 加入弹窗（拆至 AddServerModal.vue，使用 ui/Modal）----
 const showAdd = ref(false);
 const addMode = ref<"create" | "join">("create");
-const serverName = ref("");
-const inviteInput = ref("");
-const addBusy = ref(false);
-const addError = ref("");
 
 function openAdd(mode: "create" | "join") {
   close();
-  showAdd.value = true;
   addMode.value = mode;
-  serverName.value = "";
-  inviteInput.value = "";
-  addError.value = "";
-}
-
-/** 邀请输入兼容整链接（/invite/<token>、?invite=<token>）与裸 token */
-function extractToken(input: string): string {
-  const s = input.trim();
-  if (!s) return "";
-  try {
-    const u = new URL(s, window.location.origin);
-    const m = /\/invite\/([^/?#]+)/.exec(u.pathname);
-    if (m) return decodeURIComponent(m[1]);
-    const q = u.searchParams.get("invite");
-    if (q) return q;
-  } catch {
-    /* 非 URL → 裸 token */
-  }
-  return s;
-}
-
-async function submitAdd() {
-  addError.value = "";
-  if (addMode.value === "create") {
-    const name = serverName.value.trim();
-    if (!name) {
-      addError.value = "请输入服务器名称";
-      return;
-    }
-    addBusy.value = true;
-    try {
-      const org = await serverStore.createServer(name);
-      serverStore.setActive(org.id);
-      showAdd.value = false;
-      uiStore.closeMobileDrawer();
-      const ch = await channelStore.resolveLandingChannel(org.id);
-      void router.push(channelPath(org.id, ch));
-    } catch (e: any) {
-      addError.value = e?.message || "创建失败";
-    } finally {
-      addBusy.value = false;
-    }
-    return;
-  }
-  const token = extractToken(inviteInput.value);
-  if (!token) {
-    addError.value = "请输入邀请链接或邀请码";
-    return;
-  }
-  addBusy.value = true;
-  try {
-    const r = await serverStore.acceptInvite(token);
-    serverStore.setActive(r.serverId);
-    showAdd.value = false;
-    uiStore.closeMobileDrawer();
-    const ch = await channelStore.resolveLandingChannel(r.serverId);
-    void router.push(channelPath(r.serverId, ch));
-  } catch (e: any) {
-    addError.value = e?.message || "加入失败";
-  } finally {
-    addBusy.value = false;
-  }
+  showAdd.value = true;
 }
 </script>
 
@@ -410,73 +345,5 @@ async function submitAdd() {
     </div>
   </Teleport>
 
-  <!-- 创建 / 加入弹层 -->
-  <Teleport to="body">
-    <div v-if="showAdd" class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" @click.self="showAdd = false">
-      <div class="w-full max-w-sm rounded-xl bg-white p-4 shadow-xl dark:bg-gray-800">
-        <div class="mb-3 flex items-center justify-between">
-          <div class="flex gap-1 rounded-lg bg-gray-100 p-1 dark:bg-gray-700">
-            <button
-              :class="[
-                'rounded-md px-3 py-1 text-sm',
-                addMode === 'create'
-                  ? 'bg-white font-medium text-gray-900 shadow-sm dark:bg-gray-600 dark:text-white'
-                  : 'text-gray-500 dark:text-gray-300',
-              ]"
-              @click="addMode = 'create'"
-            >
-              创建服务器
-            </button>
-            <button
-              :class="[
-                'rounded-md px-3 py-1 text-sm',
-                addMode === 'join'
-                  ? 'bg-white font-medium text-gray-900 shadow-sm dark:bg-gray-600 dark:text-white'
-                  : 'text-gray-500 dark:text-gray-300',
-              ]"
-              @click="addMode = 'join'"
-            >
-              加入服务器
-            </button>
-          </div>
-          <button class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200" aria-label="关闭" @click="showAdd = false">
-            <X class="h-5 w-5" />
-          </button>
-        </div>
-
-        <div v-if="addMode === 'create'" class="space-y-3">
-          <p class="text-xs text-muted">为你的团队创建一个服务器，频道和成员都在其中。</p>
-          <input
-            v-model="serverName"
-            type="text"
-            maxlength="100"
-            placeholder="服务器名称"
-            class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-gray-600 dark:bg-gray-700 dark:text-white"
-            @keydown.enter="submitAdd"
-          />
-        </div>
-        <div v-else class="space-y-3">
-          <p class="text-xs text-muted">粘贴邀请链接或邀请码，加入别人的服务器。</p>
-          <input
-            v-model="inviteInput"
-            type="text"
-            placeholder="https://…/invite/xxxx 或邀请码"
-            class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-gray-600 dark:bg-gray-700 dark:text-white"
-            @keydown.enter="submitAdd"
-          />
-        </div>
-
-        <p v-if="addError" class="mt-2 text-xs text-red-500">{{ addError }}</p>
-
-        <button
-          class="mt-4 flex w-full items-center justify-center gap-1 rounded-lg bg-blue-600 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-          :disabled="addBusy"
-          @click="submitAdd"
-        >
-          <Check v-if="!addBusy" class="h-4 w-4" />
-          {{ addBusy ? "处理中…" : addMode === "create" ? "创建" : "加入" }}
-        </button>
-      </div>
-    </div>
-  </Teleport>
+  <AddServerModal :open="showAdd" :initial-mode="addMode" @close="showAdd = false" />
 </template>

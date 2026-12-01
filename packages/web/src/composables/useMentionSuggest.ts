@@ -39,8 +39,10 @@ export function useMentionSuggest(
 
   const scopeChannelId = computed(() => toValue(scope)?.channelId);
   const scopeChannelType = computed(() => toValue(scope)?.channelType);
+  let loadSeq = 0;
 
   const loadCandidates = async () => {
+    const seq = ++loadSeq;
     const list: MentionCandidate[] = [];
     const memberScoped = !!scopeChannelType.value && scopeChannelType.value !== "public";
     if (memberScoped) {
@@ -64,7 +66,7 @@ export function useMentionSuggest(
           });
         }
       } catch {}
-      candidates.value = list;
+      if (seq === loadSeq) candidates.value = list;
       return;
     }
     // Fetch agents
@@ -111,13 +113,7 @@ export function useMentionSuggest(
         });
       }
     } catch {}
-    // Fallback if nothing loaded
-    if (list.length === 0) {
-      list.push({ handle: "alice", displayName: "Alice", type: "user", id: "fallback-1" });
-      list.push({ handle: "demo", displayName: "Demo", type: "user", id: "fallback-2" });
-      list.push({ handle: "local-agent-test", displayName: "Local Test", type: "agent", id: "fallback-3" });
-    }
-    candidates.value = list;
+    if (seq === loadSeq) candidates.value = list;
   };
 
   // 进频道 / 切换频道时加载一次；scope 为响应式来源时随 channelId/channelType 变化重载
@@ -181,8 +177,8 @@ export function useMentionSuggest(
     }
     if (atIdx >= 0) {
       const q = text.slice(atIdx + 1, cursorPos);
-      // 新的 @ 会话（query 为空）→ 重新拉候选，频道刚加的成员立刻可 @
-      if (q === "") loadCandidates();
+      // 仅在新的 @ 会话开启时重拉候选（避免同会话内退格回 "@" 重复发请求）
+      if (q === "" && !mentionActive.value) void loadCandidates();
       mentionActive.value = true;
       query.value = q;
     } else {

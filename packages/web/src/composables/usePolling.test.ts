@@ -30,4 +30,16 @@ describe("startPolling（usePolling 的计时核心）", () => {
     vi.advanceTimersByTime(300);
     expect(fn).toHaveBeenCalledTimes(2); // 停止后零触发
   });
+
+  it("异步回调 reject 或同步抛错均被安全兜底，不中断后续轮询", async () => {
+    const fn = vi.fn(async () => {
+      throw new Error("boom");
+    });
+    const { stop } = startPolling(fn, 100);
+
+    vi.advanceTimersByTime(250);
+    await Promise.resolve();
+    expect(fn).toHaveBeenCalledTimes(2);
+    stop();
+  });
 });

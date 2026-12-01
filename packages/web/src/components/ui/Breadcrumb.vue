@@ -18,7 +18,7 @@ defineProps<{
       <RouterLink v-if="item.to && idx < items.length - 1" :to="item.to" class="hover:text-blue-500 hover:underline">
         {{ item.label }}
       </RouterLink>
-      <span v-else :class="idx === items.length - 1 ? 'font-medium text-ink' : ''">{{ item.label }}</span>
+      <span v-else :class="idx === items.length - 1 ? 'text-base font-semibold text-ink' : ''">{{ item.label }}</span>
     </span>
   </nav>
 </template>

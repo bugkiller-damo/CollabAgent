@@ -115,6 +115,22 @@ describe("authStore.logout / updateUser", () => {
     expect(localStorage.getItem("theme")).toBe("dark"); // UI 偏好键不在清盘口径内
   });
 
+  it("clearSession：仅清本地态与缓存，不发 /api/auth/logout", () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => okResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    localStorage.setItem("msgs_#general", "[]");
+
+    const store = useAuthStore();
+    store.updateUser({ id: "u1", handle: "alice" });
+    store.clearSession();
+
+    expect(store.isAuthenticated).toBe(false);
+    expect(store.user).toBeNull();
+    expect(localStorage.getItem("user")).toBeNull();
+    expect(localStorage.getItem("msgs_#general")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("updateUser：浅合并既有字段并持久化", () => {
     const store = useAuthStore();
     store.updateUser({ id: "u1", handle: "alice" });

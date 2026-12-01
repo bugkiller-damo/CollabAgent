@@ -8,5 +8,6 @@ export { default as IconButton } from "./IconButton.vue";
 export { default as Input } from "./Input.vue";
 export { default as Modal } from "./Modal.vue";
 export { default as NavItem } from "./NavItem.vue";
+export { default as SegmentedControl } from "./SegmentedControl.vue";
 export { default as Textarea } from "./Textarea.vue";
 export { default as Tooltip } from "./Tooltip.vue";

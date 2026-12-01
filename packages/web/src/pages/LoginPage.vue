@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { ref } from "vue";
-import { RouterLink, useRouter } from "vue-router";
+import { computed, ref } from "vue";
+import { RouterLink, useRoute, useRouter } from "vue-router";
 import Button from "../components/ui/Button.vue";
 import Card from "../components/ui/Card.vue";
 import Input from "../components/ui/Input.vue";
 import { useAuthStore } from "../stores/authStore";
 
 const authStore = useAuthStore();
+const route = useRoute();
 const router = useRouter();
 
+const sessionExpired = computed(() => route.query.expired === "1");
 const login = ref("");
 const password = ref("");
 const rememberMe = ref(false);
@@ -66,21 +68,36 @@ function handleDevBypass() {
         <p class="mt-1 text-sm text-muted">登录到工作区</p>
       </div>
 
+      <div
+        v-if="sessionExpired"
+        class="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-center text-sm text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-300"
+      >
+        登录会话已失效，请重新登录
+      </div>
+
       <form class="space-y-4" @submit.prevent="handleLogin">
-        <Input
-          type="text"
-          placeholder="用户名或邮箱"
-          :value="login"
-          @input="login = ($event.target as HTMLInputElement).value"
-          autocomplete="username"
-        />
-        <Input
-          type="password"
-          placeholder="密码"
-          :value="password"
-          @input="password = ($event.target as HTMLInputElement).value"
-          autocomplete="current-password"
-        />
+        <div>
+          <label for="login-account" class="mb-1 block text-xs font-medium text-subtle">用户名或邮箱</label>
+          <Input
+            id="login-account"
+            type="text"
+            placeholder="请输入用户名或邮箱"
+            :value="login"
+            @input="login = ($event.target as HTMLInputElement).value"
+            autocomplete="username"
+          />
+        </div>
+        <div>
+          <label for="login-password" class="mb-1 block text-xs font-medium text-subtle">密码</label>
+          <Input
+            id="login-password"
+            type="password"
+            placeholder="请输入密码"
+            :value="password"
+            @input="password = ($event.target as HTMLInputElement).value"
+            autocomplete="current-password"
+          />
+        </div>
         <label class="flex items-center gap-2 text-sm text-subtle">
           <input
             type="checkbox"

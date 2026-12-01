@@ -28,6 +28,7 @@ const collapsed = ref(
 const daemonOn = ref<boolean | null>(null);
 const claudeOn = ref<boolean | null>(null);
 const hasAgent = ref<boolean | null>(null);
+const hasTeammates = ref(false);
 
 function load() {
   if (dismissed.value) return;
@@ -47,6 +48,11 @@ function load() {
     .catch(() => {
       hasAgent.value = false;
     });
+  apiGet<{ humans?: unknown[] }>("/api/server/info")
+    .then((d) => {
+      hasTeammates.value = (d.humans || []).length > 1;
+    })
+    .catch(() => {});
 }
 
 onMounted(() => {
@@ -62,7 +68,7 @@ const steps = computed<Step[]>(() => [
     cta: daemonOn.value && !claudeOn.value ? "去安装 Claude" : "去连接",
   },
   { label: "创建第一个 Agent", done: !!hasAgent.value, to: "/computers", cta: "去创建" },
-  { label: "邀请同事加入（可选）", done: false, to: "/people", cta: "去邀请" },
+  { label: "邀请同事加入（可选）", done: hasTeammates.value, to: "/people", cta: "去邀请" },
 ]);
 
 const show = computed(() => {

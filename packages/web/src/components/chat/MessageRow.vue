@@ -194,7 +194,7 @@ function onEditKeydown(e: KeyboardEvent) {
 
 // 对齐 React 编辑框的 autoFocus：进入编辑态后聚焦 textarea
 watch(editing, (val) => {
-  if (val) nextTick(() => editTextareaRef.value?.focus());
+  if (val) void nextTick().then(() => editTextareaRef.value?.focus());
 });
 
 function goToThread() {

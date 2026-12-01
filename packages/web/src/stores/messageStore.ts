@@ -8,6 +8,31 @@ import { CACHE_PREFIX, onMessageCachesCleared, PENDING_CACHE_KEY } from "../lib/
 import { parseScopedTarget } from "../lib/nav";
 import { toast } from "./toastStore";
 
+type GroupedReaction = { emoji: string; userIds: string[] };
+
+type StoredMessage = Omit<Message, "reactions"> & {
+  editedAt?: string;
+  deleted?: boolean;
+  reactions?: GroupedReaction[];
+  replyCount?: number;
+  _replyCount?: number;
+  reply_count?: number;
+  task_number?: number;
+  task_status?: string;
+};
+
+function asStored(m: Message): StoredMessage {
+  return m as unknown as StoredMessage;
+}
+
+function toMessage(m: StoredMessage): Message {
+  return m as unknown as Message;
+}
+
+function errMsg(err: unknown): string {
+  return (err as { message?: string })?.message || "网络错误";
+}
+
 /**
  * guild 化：频道类 target 的本地 key 是 "<serverId>:#<name>"（见 lib/nav.ts）。
  * 调 API 前解包——线上协议仍是 #name / dm:uuid，server 语境走 x-server-id 头；
@@ -96,6 +121,16 @@ export const useMessageStore = defineStore("messages", () => {
   const loadError = ref<Record<string, string>>({});
   // 离线发送队列（按 target 分组，持久化到 localStorage，切频道/刷新不丢）
   const pendingByTarget = ref<Record<string, PendingItem[]>>(loadPending());
+  // 最近一次消息变更事件（供 ThreadView 等持本地快照的视图实时同步编辑/删除）
+  const lastMutation = ref<{
+    seq: number;
+    kind: "update" | "delete";
+    id: string;
+    content?: string;
+    editedAt?: string;
+    remove?: boolean;
+  } | null>(null);
+  let mutationSeq = 0;
 
   // #19 登出清盘联动：authStore.logout() → clearMessageCaches()（清 localStorage）→
   // 本回调清内存态。SPA 登出不整页刷新，store 单例跨登录存活——内存态不清，
@@ -163,9 +198,9 @@ export const useMessageStore = defineStore("messages", () => {
         delete nextErrors[channel];
         loadError.value = nextErrors;
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       // 请求失败保留缓存内容；原因落 loadError 供 UI 区分「空频道」与「加载失败」（P1-11）
-      loadError.value = { ...loadError.value, [channel]: err?.message || "网络错误" };
+      loadError.value = { ...loadError.value, [channel]: errMsg(err) };
       loading.value = false;
     }
   }
@@ -175,7 +210,7 @@ export const useMessageStore = defineStore("messages", () => {
     const existing = messagesByTarget.value[target] || [];
     if (existing.find((m) => m.id === message.id)) return;
     // Don't add thread replies to main channel view — they belong in thread view only
-    if ((message as any).threadId) return;
+    if (message.threadId) return;
     const updated = [...existing, message];
     saveCache(target, updated);
     messagesByTarget.value = {
@@ -195,14 +230,37 @@ export const useMessageStore = defineStore("messages", () => {
    * 不写 localStorage 缓存、不推进 lastSeenSeq：ThreadView 挂载即走 REST loadThread，
    * 缓存无人消费；线程 seq 与主频道共用序列，推进了也没有补拉端点对应。
    */
-  function receiveThreadReply(threadKey: string, message: Message): void {
+  function receiveThreadReply(
+    threadKey: string,
+    message: Message,
+    parentTargetKey?: string,
+    parentThreadId?: string,
+  ): void {
     threadKeys.add(threadKey);
     const existing = messagesByTarget.value[threadKey] || [];
     if (existing.find((m) => m.id === message.id)) return;
-    messagesByTarget.value = {
+    const nextByTarget: Record<string, Message[]> = {
       ...messagesByTarget.value,
       [threadKey]: [...existing, message],
     };
+    // 同步递增主频道父消息的 replyCount，无需重拉历史即可实时反映回复数
+    if (parentTargetKey && parentThreadId && nextByTarget[parentTargetKey]) {
+      let parentUpdated = false;
+      const updatedParentList = nextByTarget[parentTargetKey].map((raw) => {
+        const m = asStored(raw);
+        if (m.id === parentThreadId || (parentThreadId.length >= 8 && String(m.id).startsWith(parentThreadId))) {
+          parentUpdated = true;
+          const prevCount = Number(m._replyCount ?? m.replyCount ?? m.reply_count ?? 0);
+          return toMessage({ ...m, replyCount: prevCount + 1, _replyCount: prevCount + 1 });
+        }
+        return raw;
+      });
+      if (parentUpdated) {
+        nextByTarget[parentTargetKey] = updatedParentList;
+        saveCache(parentTargetKey, updatedParentList);
+      }
+    }
+    messagesByTarget.value = nextByTarget;
   }
 
   // ---- 断线增量补拉（重连后按 lastSeenSeq 分页补齐缺口）----
@@ -362,8 +420,8 @@ export const useMessageStore = defineStore("messages", () => {
               toast.info(`${unreachable.join("、")} 的 daemon 未在本频道所属 server 上线，消息已发出但不会唤醒`);
           }
           removePending(target, next.tempId);
-        } catch (err: any) {
-          setPendingStatus(target, next.tempId, "failed", err?.message || "网络错误");
+        } catch (err: unknown) {
+          setPendingStatus(target, next.tempId, "failed", errMsg(err));
           return;
         }
       }
@@ -396,8 +454,8 @@ export const useMessageStore = defineStore("messages", () => {
         at.init,
       );
       removePending(target, tempId);
-    } catch (err: any) {
-      setPendingStatus(target, tempId, "failed", err?.message || "网络错误");
+    } catch (err: unknown) {
+      setPendingStatus(target, tempId, "failed", errMsg(err));
     }
   }
 
@@ -426,21 +484,31 @@ export const useMessageStore = defineStore("messages", () => {
   }
 
   function applyMessageUpdate(messageId: string, content: string, editedAt?: string): void {
+    const resolvedEditedAt = editedAt || new Date().toISOString();
     const next: Record<string, Message[]> = {};
     for (const k in messagesByTarget.value) {
-      next[k] = messagesByTarget.value[k].map((m: any) =>
-        m.id === messageId ? { ...m, content, editedAt: editedAt || new Date().toISOString() } : m,
-      );
+      next[k] = messagesByTarget.value[k].map((raw) => {
+        const m = asStored(raw);
+        return m.id === messageId ? toMessage({ ...m, content, editedAt: resolvedEditedAt }) : raw;
+      });
     }
     messagesByTarget.value = next;
+    lastMutation.value = {
+      seq: ++mutationSeq,
+      kind: "update",
+      id: messageId,
+      content,
+      editedAt: resolvedEditedAt,
+    };
   }
 
   function applyMessageTask(messageId: string, taskNumber: number): void {
     const next: Record<string, Message[]> = {};
     for (const k in messagesByTarget.value) {
-      next[k] = messagesByTarget.value[k].map((m: any) =>
-        m.id === messageId ? { ...m, task_number: taskNumber, task_status: "todo" } : m,
-      );
+      next[k] = messagesByTarget.value[k].map((raw) => {
+        const m = asStored(raw);
+        return m.id === messageId ? toMessage({ ...m, task_number: taskNumber, task_status: "todo" }) : raw;
+      });
     }
     messagesByTarget.value = next;
   }
@@ -464,33 +532,41 @@ export const useMessageStore = defineStore("messages", () => {
     const next: Record<string, Message[]> = {};
     for (const k in messagesByTarget.value) {
       if (opts?.remove) {
-        next[k] = messagesByTarget.value[k].filter((m: any) => m.id !== messageId);
+        next[k] = messagesByTarget.value[k].filter((m) => m.id !== messageId);
       } else {
-        next[k] = messagesByTarget.value[k].map((m: any) =>
-          m.id === messageId ? { ...m, content: "", deleted: true } : m,
-        );
+        next[k] = messagesByTarget.value[k].map((raw) => {
+          const m = asStored(raw);
+          return m.id === messageId ? toMessage({ ...m, content: "", deleted: true }) : raw;
+        });
       }
     }
     messagesByTarget.value = next;
+    lastMutation.value = {
+      seq: ++mutationSeq,
+      kind: "delete",
+      id: messageId,
+      remove: !!opts?.remove,
+    };
   }
 
   function applyReaction(messageId: string, emoji: string, userId: string, action: "add" | "remove"): void {
     const next: Record<string, Message[]> = {};
     for (const k in messagesByTarget.value) {
-      next[k] = messagesByTarget.value[k].map((m: any) => {
-        if (m.id !== messageId) return m;
-        const reactions: { emoji: string; userIds: string[] }[] = m.reactions || [];
+      next[k] = messagesByTarget.value[k].map((raw) => {
+        const m = asStored(raw);
+        if (m.id !== messageId) return raw;
+        const reactions: GroupedReaction[] = m.reactions || [];
         const idx = reactions.findIndex((r) => r.emoji === emoji);
-        let newReactions: typeof reactions;
+        let newReactions: GroupedReaction[];
         if (action === "add") {
           if (idx >= 0) {
-            if (reactions[idx].userIds.includes(userId)) return m;
+            if (reactions[idx].userIds.includes(userId)) return raw;
             newReactions = reactions.map((r, i) => (i === idx ? { ...r, userIds: [...r.userIds, userId] } : r));
           } else {
             newReactions = [...reactions, { emoji, userIds: [userId] }];
           }
         } else {
-          if (idx < 0) return m;
+          if (idx < 0) return raw;
           const newUserIds = reactions[idx].userIds.filter((u) => u !== userId);
           if (newUserIds.length === 0) {
             newReactions = reactions.filter((_, i) => i !== idx);
@@ -498,7 +574,7 @@ export const useMessageStore = defineStore("messages", () => {
             newReactions = reactions.map((r, i) => (i === idx ? { ...r, userIds: newUserIds } : r));
           }
         }
-        return { ...m, reactions: newReactions };
+        return toMessage({ ...m, reactions: newReactions });
       });
     }
     messagesByTarget.value = next;
@@ -510,6 +586,7 @@ export const useMessageStore = defineStore("messages", () => {
     loading,
     loadError,
     pendingByTarget,
+    lastMutation,
     fetchHistory,
     receiveMessage,
     receiveThreadReply,

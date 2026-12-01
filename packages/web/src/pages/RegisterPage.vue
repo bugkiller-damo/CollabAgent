@@ -64,7 +64,7 @@ async function handleRegister() {
       },
     );
     localStorage.setItem("user", JSON.stringify(data.user));
-    authStore.user = data.user as any;
+    authStore.user = data.user;
     authStore.isAuthenticated = true;
     // guild 化：受邀注册 → InviteAcceptPage 幂等接邀请并落地被邀 server；
     // 普通注册 → 强制向导创建自己的服务器
@@ -99,32 +99,47 @@ async function handleRegister() {
       </div>
 
       <form class="space-y-4" @submit.prevent="handleRegister">
-        <Input
-          type="text"
-          placeholder="用户名"
-          :value="handle"
-          @input="handle = ($event.target as HTMLInputElement).value"
-          required
-          minlength="2"
-          maxlength="20"
-        />
-        <Input
-          type="email"
-          placeholder="邮箱（用于找回密码）"
-          :value="email"
-          @input="email = ($event.target as HTMLInputElement).value"
-        />
         <div>
+          <label for="register-handle" class="mb-1 block text-xs font-medium text-subtle">用户名</label>
+          <Input
+            id="register-handle"
+            type="text"
+            placeholder="2-20 位字母、数字或下划线"
+            :value="handle"
+            @input="handle = ($event.target as HTMLInputElement).value"
+            required
+            minlength="2"
+            maxlength="20"
+            autocomplete="username"
+          />
+        </div>
+        <div>
+          <label for="register-email" class="mb-1 block text-xs font-medium text-subtle">邮箱</label>
+          <Input
+            id="register-email"
+            type="email"
+            placeholder="用于找回密码"
+            :value="email"
+            @input="email = ($event.target as HTMLInputElement).value"
+            required
+            autocomplete="email"
+          />
+        </div>
+        <div>
+          <label for="register-password" class="mb-1 block text-xs font-medium text-subtle">密码</label>
           <div class="relative">
             <Input
+              id="register-password"
               :type="showPwd ? 'text' : 'password'"
-              placeholder="密码（至少8位，含字母和数字）"
+              placeholder="至少 8 位，含字母和数字"
               :value="password"
               @input="password = ($event.target as HTMLInputElement).value"
+              autocomplete="new-password"
               class="pr-10"
             />
             <button
               type="button"
+              :aria-label="showPwd ? '隐藏密码' : '显示密码'"
               class="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-gray-600 dark:hover:text-gray-200"
               @click="showPwd = !showPwd"
             >
@@ -134,12 +149,17 @@ async function handleRegister() {
           </div>
           <PasswordStrength :password="password" />
         </div>
-        <Input
-          :type="showPwd ? 'text' : 'password'"
-          placeholder="确认密码"
-          :value="confirmPwd"
-          @input="confirmPwd = ($event.target as HTMLInputElement).value"
-        />
+        <div>
+          <label for="register-confirm" class="mb-1 block text-xs font-medium text-subtle">确认密码</label>
+          <Input
+            id="register-confirm"
+            :type="showPwd ? 'text' : 'password'"
+            placeholder="再次输入密码"
+            :value="confirmPwd"
+            @input="confirmPwd = ($event.target as HTMLInputElement).value"
+            autocomplete="new-password"
+          />
+        </div>
         <Button type="submit" :loading="loading" class="w-full">注册</Button>
         <p v-if="error" class="text-center text-sm text-red-500">{{ error }}</p>
       </form>

@@ -8,7 +8,7 @@ class FakeSocket implements WebSocketLike {
   readyState = 0; // CONNECTING
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((ev?: { code?: number; reason?: string }) => void) | null = null;
   onerror: ((ev?: unknown) => void) | null = null;
   sent: string[] = [];
   closed = false;
@@ -19,11 +19,11 @@ class FakeSocket implements WebSocketLike {
   send(data: string) {
     this.sent.push(data);
   }
-  close() {
+  close(code?: number, reason?: string) {
     if (this.closed) return;
     this.closed = true;
     this.readyState = 3;
-    this.onclose?.();
+    this.onclose?.(code !== undefined ? { code, reason } : undefined);
   }
   // 测试驱动
   open() {
@@ -39,12 +39,14 @@ function setup(overrides: {
   onEvent?: (m: any) => void;
   onConnect?: (isReconnect: boolean) => void;
   onStatus?: (s: WsConnStatus, attempt: number) => void;
+  onAuthError?: (code: number, reason?: string) => void;
   minReconnectDelayMs?: number;
   inboundWatchdogMs?: number;
 }) {
   const events: any[] = [];
   const statuses: [WsConnStatus, number][] = [];
   const connects: boolean[] = [];
+  const authErrors: Array<[number, string | undefined]> = [];
   const mgr = createWsManager({
     url: "ws://test/ws",
     minReconnectDelayMs: 100,
@@ -54,8 +56,9 @@ function setup(overrides: {
     onEvent: overrides.onEvent ?? ((m) => events.push(m)),
     onStatus: overrides.onStatus ?? ((s, a) => statuses.push([s, a])),
     onConnect: overrides.onConnect ?? ((r) => connects.push(r)),
+    onAuthError: overrides.onAuthError ?? ((c, r) => authErrors.push([c, r])),
   });
-  return { mgr, events, statuses, connects };
+  return { mgr, events, statuses, connects, authErrors };
 }
 
 beforeEach(() => {
@@ -154,5 +157,26 @@ describe("wsManager", () => {
     mgr.start();
     mgr.start();
     expect(FakeSocket.instances.length).toBe(1);
+  });
+
+  it("服务端以 4001 拒绝鉴权：触发 onAuthError、置 disconnected 且不再重连", () => {
+    const { mgr, statuses, authErrors } = setup({});
+    mgr.start();
+    FakeSocket.instances[0].close(4001, "session revoked");
+
+    expect(authErrors).toEqual([[4001, "session revoked"]]);
+    expect(statuses.at(-1)).toEqual(["disconnected", 0]);
+    vi.advanceTimersByTime(10000);
+    expect(FakeSocket.instances.length).toBe(1);
+  });
+
+  it("CONNECTING 阶段卡死超过 watchdogMs → 主动 close 并重连", () => {
+    const { mgr } = setup({});
+    mgr.start();
+    const sock = FakeSocket.instances[0];
+    vi.advanceTimersByTime(1000);
+    expect(sock.closed).toBe(true);
+    vi.advanceTimersByTime(100);
+    expect(FakeSocket.instances.length).toBe(2);
   });
 });

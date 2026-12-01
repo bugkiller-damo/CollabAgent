@@ -5,15 +5,20 @@ import { useRoute } from "vue-router";
 import { apiGet } from "../api";
 import AgentProgressBar from "../components/agent/AgentProgressBar.vue";
 import PendingInterruptBanner from "../components/agent/PendingInterruptBanner.vue";
+import DateDivider from "../components/chat/DateDivider.vue";
 import MessageComposer, { type ComposerAttachment } from "../components/chat/MessageComposer.vue";
 import MessageRow from "../components/chat/MessageRow.vue";
 import PendingRow from "../components/chat/PendingRow.vue";
+import type { ListItem } from "../components/chat/types";
+import VirtualMessageList from "../components/chat/VirtualMessageList.vue";
 import EmptyState from "../components/EmptyState.vue";
 import PageHeader from "../components/layout/PageHeader.vue";
 import MessageSkeleton from "../components/skeleton/MessageSkeleton.vue";
 import Avatar from "../components/ui/Avatar.vue";
+import { buildMessageListItems } from "../lib/formatTime";
 import { useChannelStore, useInterruptStore, useMessageStore, useUiStore } from "../stores";
 
+const VIRTUAL_THRESHOLD = 100;
 const EMPTY: Message[] = [];
 
 interface Peer {
@@ -51,6 +56,12 @@ const loading = computed(() => messageStore.loading);
 // P1-11：历史加载失败原因（按 convKey），非空时空态分支显示错误态而非「还没有私信」
 const loadError = computed(() => (convKey.value ? messageStore.loadError[convKey.value] : undefined));
 const online = computed(() => uiStore.online);
+const useVirtual = computed(() => messages.value.length + pending.value.length > VIRTUAL_THRESHOLD);
+const listItems = computed<ListItem[]>(() => buildMessageListItems(messages.value, pending.value));
+function prevMsgAt(idx: number) {
+  const prev = idx > 0 ? listItems.value[idx - 1] : undefined;
+  return prev?.kind === "msg" ? prev.data : undefined;
+}
 
 const title = computed(() => peer.value?.displayName || peer.value?.handle || peerName.value || "私信");
 const subtitle = computed(() => `@${peer.value?.handle || peerName.value || ""}`);
@@ -107,7 +118,7 @@ watch(
   [messages, pending],
   () => {
     if (!stickToBottom.value) return;
-    nextTick(() => {
+    void nextTick().then(() => {
       pinToBottom();
       requestAnimationFrame(pinToBottom);
     });
@@ -117,7 +128,7 @@ watch(
 
 function scrollToBottom() {
   stickToBottom.value = true;
-  nextTick(() => {
+  void nextTick().then(() => {
     pinToBottom();
     requestAnimationFrame(pinToBottom);
   });
@@ -208,16 +219,30 @@ function setAttachments(next: ComposerAttachment[]) {
       />
     </div>
 
+    <VirtualMessageList
+      v-else-if="useVirtual"
+      :items="listItems"
+      :channel-name="convKey"
+      :channel-id="dmChannelId"
+      @retry="retryPending"
+      @discard="discardPending"
+    />
+
     <div v-else ref="containerRef" class="min-h-0 flex-1 space-y-1 overflow-y-auto p-4" @scroll.passive="onListScroll">
-      <MessageRow
-        v-for="(m, idx) in messages"
-        :key="m.id"
-        :msg="m"
-        :channel-name="convKey"
-        :channel-id="dmChannelId"
-        :prev-msg="messages[idx - 1]"
-      />
-      <PendingRow v-for="p in pending" :key="p.tempId" :item="p" @retry="retryPending" @discard="discardPending" />
+      <template
+        v-for="(item, idx) in listItems"
+        :key="item.kind === 'date' ? item.key : item.kind === 'msg' ? item.data.id : item.data.tempId"
+      >
+        <DateDivider v-if="item.kind === 'date'" :label="item.label" />
+        <MessageRow
+          v-else-if="item.kind === 'msg'"
+          :msg="item.data"
+          :channel-name="convKey"
+          :channel-id="dmChannelId"
+          :prev-msg="prevMsgAt(idx)"
+        />
+        <PendingRow v-else :item="item.data" @retry="retryPending" @discard="discardPending" />
+      </template>
     </div>
 
     <div class="border-t border-gray-200 p-4 dark:border-gray-700">

@@ -13,13 +13,29 @@ import Input from "../ui/Input.vue";
 const props = withDefaults(
   defineProps<{
     agentId: string;
-    field: "displayName" | "description" | "runtime" | "model" | "avatarUrl" | "entrypoint";
+    field:
+      | "displayName"
+      | "description"
+      | "runtime"
+      | "model"
+      | "avatarUrl"
+      | "entrypoint"
+      | "permissionMode"
+      | "projectDir"
+      | "addDirs";
     /** 展示值，也是编辑草稿的种子值 */
     value: string;
     /** 不可编辑（非自己的 agent）时只渲染 slot，不出铅笔 */
     editable?: boolean;
     kind?: "text" | "select";
-    options?: { value: string; label: string }[];
+    options?: { value: string; label: string; disabled?: boolean }[];
+    /** P0-1：draft 等于该值时 PATCH 发 null（清键回默认，如 permissionMode 的 whitelist 档） */
+    nullOnValue?: string;
+    /** P0-1：draft 等于该值时先弹确认（confirmMessage），取消则不保存 */
+    confirmOnValue?: string;
+    confirmMessage?: string;
+    /** P0-3：draft → PATCH 值自定义转换（如逗号分行文本 → string[]；返回 null 清键）。优先于 nullOnValue */
+    toPatchValue?: (draft: string) => unknown;
     /**
      * 随 PATCH 捎带的兄弟字段当前值。批次 C（P1.3）起支持函数形态——
      * bridge 的 runtime/entrypoint/model 是耦合三元组（换 entrypoint 要按
@@ -27,7 +43,16 @@ const props = withDefaults(
      */
     extraPatch?: Record<string, string> | ((draft: string) => Record<string, string>);
   }>(),
-  { editable: true, kind: "text", options: undefined, extraPatch: undefined },
+  {
+    editable: true,
+    kind: "text",
+    options: undefined,
+    extraPatch: undefined,
+    nullOnValue: undefined,
+    confirmOnValue: undefined,
+    confirmMessage: undefined,
+    toPatchValue: undefined,
+  },
 );
 
 const emit = defineEmits<{ saved: [value: string] }>();
@@ -54,8 +79,22 @@ async function confirm() {
   if (saving.value) return;
   saving.value = true;
   try {
+    if (
+      props.confirmOnValue !== undefined &&
+      draft.value === props.confirmOnValue &&
+      props.confirmMessage &&
+      !window.confirm(props.confirmMessage)
+    ) {
+      saving.value = false;
+      return;
+    }
     const extra = typeof props.extraPatch === "function" ? props.extraPatch(draft.value) : props.extraPatch;
-    await apiPatch(`/api/agents/${props.agentId}`, { ...extra, [props.field]: draft.value });
+    const fieldValue = props.toPatchValue
+      ? props.toPatchValue(draft.value)
+      : props.nullOnValue !== undefined && draft.value === props.nullOnValue
+        ? null
+        : draft.value;
+    await apiPatch(`/api/agents/${props.agentId}`, { ...extra, [props.field]: fieldValue });
     editing.value = false;
     emit("saved", draft.value);
   } catch (err: any) {
@@ -89,7 +128,7 @@ async function confirm() {
         class="h-7 rounded-md border border-gray-300 bg-gray-100 px-2 text-sm text-gray-900 disabled:opacity-50 dark:border-gray-600 dark:bg-gray-700 dark:text-white"
         @keydown.esc="cancel"
       >
-        <option v-for="o in options" :key="o.value" :value="o.value">{{ o.label }}</option>
+        <option v-for="o in options" :key="o.value" :value="o.value" :disabled="o.disabled">{{ o.label }}</option>
       </select>
       <Input
         v-else

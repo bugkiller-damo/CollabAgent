@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, apiClient, apiGet, apiPost, readCsrf, uploadAttachment } from "./index";
+import { ApiError, apiClient, apiGet, apiPost, readCsrf, setUnauthorizedHandler, uploadAttachment } from "./index";
 
 // api 模块用真实实现 + stub 全局 fetch/document（vitest.config 注释口径：node 环境手工 stub）
 beforeEach(() => {
   vi.stubGlobal("document", { cookie: "sid=abc; csrf_token=tok123" });
   vi.stubGlobal("XMLHttpRequest", FakeXhr);
   FakeXhr.instances.length = 0;
+  setUnauthorizedHandler(null);
 });
 
 afterEach(() => {
+  setUnauthorizedHandler(null);
   vi.unstubAllGlobals();
 });
 
@@ -106,7 +108,7 @@ describe("apiClient CSRF double-submit", () => {
 
     await apiClient("/api/x", { method: "POST", headers: { Authorization: "Bearer x" } });
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect((init.headers as Record<string, string>)["Authorization"]).toBe("Bearer x");
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer x");
     expect((init.headers as Record<string, string>)["X-CSRF-Token"]).toBe("tok123");
   });
 });
@@ -222,5 +224,50 @@ describe("便捷封装", () => {
       xhr.onload?.();
       xhr.onabort?.();
     }).not.toThrow();
+  });
+});
+
+describe("401 会话失效拦截（setUnauthorizedHandler）", () => {
+  it("普通 /api/* 收到 401 时触发回调并仍抛出 ApiError(401)", async () => {
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => okResponse({ error: "Unauthorized" }, 401)),
+    );
+
+    await expect(apiClient("/api/channels")).rejects.toMatchObject({ status: 401, message: "Unauthorized" });
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+  });
+
+  it("/api/auth/* 或改密/注销密码错误 返回 401 不触发登出回调", async () => {
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => okResponse({ error: "用户名或密码错误" }, 401)),
+    );
+    await expect(apiPost("/api/auth/login", {})).rejects.toMatchObject({ status: 401 });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => okResponse({ error: "旧密码不正确" }, 401)),
+    );
+    await expect(apiPost("/api/profile/change-password", {})).rejects.toMatchObject({ status: 401 });
+
+    expect(onUnauth).not.toHaveBeenCalled();
+  });
+
+  it("uploadAttachment 收到 401 时同样触发回调", async () => {
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+    const p = uploadAttachment(new Blob(["x"]) as File);
+    const xhr = FakeXhr.instances[0];
+    xhr.status = 401;
+    xhr.responseText = JSON.stringify({ error: "Unauthorized" });
+    xhr.onload?.();
+    await expect(p).rejects.toMatchObject({ status: 401 });
+    expect(onUnauth).toHaveBeenCalledTimes(1);
   });
 });

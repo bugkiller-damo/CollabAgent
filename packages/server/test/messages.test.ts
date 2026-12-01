@@ -1,5 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { api, BASE, cleanupTestData, closeSql, makeOrgOwner, registerUser, uniqHandle } from "./helpers.js";
+import {
+  api,
+  BASE,
+  cleanupTestData,
+  closeSql,
+  ensureTestComputer,
+  makeOrgOwner,
+  registerUser,
+  uniqHandle,
+} from "./helpers.js";
 
 afterAll(async () => {
   await cleanupTestData();
@@ -144,6 +153,198 @@ describe("messages: 发送 / 列取 / 编辑 / 搜索 / 反应 / 删除", () => 
     expect(r.status).toBe(200);
     expect(Array.isArray(r.data.results)).toBe(true);
     if (r.data.results.length) expect(r.data.results[0]).toHaveProperty("channelId");
+  });
+
+  // ILIKE 子串语义（2026-10-29：'simple' 分词不切 CJK 改 ILIKE + pg_trgm）——
+  // 中文部分匹配 / 多词 AND / 通配符转义 / 大小写不敏感 / 空白查询短路
+  it("全文搜索：中文子串部分命中 + 多词 AND + 通配符转义 + 空白查询", async () => {
+    const marker = "zzs" + Date.now().toString(36);
+    const s = await api("/api/messages/send", {
+      method: "POST",
+      cookie: ck,
+      body: { target: "#general", content: `前缀${marker}这个我做不到，下次再说` },
+    });
+    expect(s.status).toBe(200);
+    const search = (q: string) => api(`/api/messages/search?q=${encodeURIComponent(q)}`, { cookie: ck });
+    const hasMarker = (r: any) => r.data.results.some((m: any) => m.content.includes(marker));
+
+    // 回归用例：'simple' 分词下 "这个我" 永不命中
+    const partial = await search(`${marker}这个我`);
+    expect(partial.status).toBe(200);
+    expect(hasMarker(partial)).toBe(true);
+
+    // 多词 AND：两词都命中
+    const multi = await search(`${marker} 下次`);
+    expect(hasMarker(multi)).toBe(true);
+
+    // 多词其一不命中 → 整体不命中
+    const miss = await search(`${marker} 不存在的词zz`);
+    expect(hasMarker(miss)).toBe(false);
+
+    // LIKE 通配符 % 和 _ 按字面转义，不当 wildcard
+    for (const q of [`${marker}%`, `${marker}_`]) {
+      expect(hasMarker(await search(q))).toBe(false);
+    }
+
+    // ILIKE 大小写不敏感
+    const upper = await search(marker.toUpperCase());
+    expect(hasMarker(upper)).toBe(true);
+
+    // 纯空白查询：200 空结果，不落库
+    const blank = await search("   ");
+    expect(blank.status).toBe(200);
+    expect(blank.data.results).toEqual([]);
+    expect(blank.data.total).toBe(0);
+  });
+
+  // ---- 搜索筛选（senderId+senderType / scope / channelId / since）----
+  it("搜索筛选：senderId+senderType 精确发送者；senderName 返回；senderId 单独 400", async () => {
+    const marker = "zzf" + Date.now().toString(36);
+    const other = await registerUser();
+    await api("/api/messages/send", {
+      method: "POST",
+      cookie: ck,
+      body: { target: "#general", content: `${marker} 来自甲` },
+    });
+    await api("/api/messages/send", {
+      method: "POST",
+      cookie: other.cookie,
+      body: { target: "#general", content: `${marker} 来自乙` },
+    });
+    const r = await api(`/api/messages/search?q=${marker}&senderId=${other.userId}&senderType=human`, { cookie: ck });
+    expect(r.status).toBe(200);
+    const hits = r.data.results.filter((m: any) => m.content.includes(marker));
+    expect(hits.length).toBe(1);
+    expect(hits[0].senderId).toBe(other.userId);
+    expect(hits[0].senderType).toBe("human");
+    expect(hits[0].senderName).toBeTruthy();
+    // senderId/senderType 必须成对
+    expect((await api(`/api/messages/search?q=${marker}&senderId=${other.userId}`, { cookie: ck })).status).toBe(400);
+    expect((await api(`/api/messages/search?q=${marker}&senderType=human`, { cookie: ck })).status).toBe(400);
+    // 非 UUID senderId → 400
+    expect(
+      (await api(`/api/messages/search?q=${marker}&senderId=notuuid&senderType=human`, { cookie: ck })).status,
+    ).toBe(400);
+  });
+
+  it("搜索筛选：scope=human/agent 按发送者类型过滤", async () => {
+    const marker = "zzg" + Date.now().toString(36);
+    await api("/api/messages/send", {
+      method: "POST",
+      cookie: ck,
+      body: { target: "#general", content: `${marker} 人类说` },
+    });
+    // agent 消息：owner 建 agent（own org + computer 铺底），经 /internal/agent/send 发到 #general
+    const owner = await registerUser();
+    const comp = await ensureTestComputer(owner);
+    const ag = await api("/api/agents", {
+      method: "POST",
+      cookie: owner.cookie,
+      body: { name: "sf_" + uniqHandle(), displayName: "SF", serverId: comp.serverId },
+    });
+    expect(ag.status).toBe(200);
+    const sent = await api(`/internal/agent/${ag.data.agent.id}/send`, {
+      method: "POST",
+      cookie: owner.cookie,
+      body: { target: "#general", content: `${marker} agent说` },
+    });
+    expect(sent.status).toBe(200);
+
+    const h = await api(`/api/messages/search?q=${marker}&scope=human`, { cookie: ck });
+    expect(h.status).toBe(200);
+    const hm = h.data.results.filter((m: any) => m.content.includes(marker));
+    expect(hm.length).toBe(1);
+    expect(hm[0].senderType).toBe("human");
+
+    const a = await api(`/api/messages/search?q=${marker}&scope=agent`, { cookie: ck });
+    expect(a.status).toBe(200);
+    const am = a.data.results.filter((m: any) => m.content.includes(marker));
+    expect(am.length).toBe(1);
+    expect(am[0].senderType).toBe("agent");
+    expect(am[0].senderName).toBeTruthy();
+
+    expect((await api(`/api/messages/search?q=${marker}&scope=bogus`, { cookie: ck })).status).toBe(400);
+  });
+
+  it("搜索筛选：scope=mentions 只算真提及（@handle 后不跟词符）", async () => {
+    const marker = "zzm" + Date.now().toString(36);
+    const b = await registerUser();
+    await api("/api/messages/send", {
+      method: "POST",
+      cookie: ck,
+      body: { target: "#general", content: `${marker} @${b.handle} 看下` },
+    });
+    await api("/api/messages/send", {
+      method: "POST",
+      cookie: ck,
+      body: { target: "#general", content: `${marker} @${b.handle}x 不算` },
+    });
+    const r = await api(`/api/messages/search?q=${marker}&scope=mentions`, { cookie: b.cookie });
+    expect(r.status).toBe(200);
+    const hits = r.data.results.filter((m: any) => m.content.includes(marker));
+    expect(hits.length).toBe(1);
+    expect(hits[0].content).toContain(`${b.handle} 看下`);
+  });
+
+  it("搜索筛选：channelId 限定单频道", async () => {
+    const marker = "zzc" + Date.now().toString(36);
+    const chName = "sf_" + uniqHandle();
+    expect((await api("/api/channels", { method: "POST", cookie: ck, body: { name: chName } })).status).toBe(200);
+    await api("/api/messages/send", {
+      method: "POST",
+      cookie: ck,
+      body: { target: "#general", content: `${marker} 在general` },
+    });
+    await api("/api/messages/send", {
+      method: "POST",
+      cookie: ck,
+      body: { target: `#${chName}`, content: `${marker} 在专属频道` },
+    });
+    const res = await api(`/api/channels/resolve?target=${encodeURIComponent("#" + chName)}`, { cookie: ck });
+    expect(res.status).toBe(200);
+    const cid = res.data.id;
+    const r = await api(`/api/messages/search?q=${marker}&channelId=${cid}`, { cookie: ck });
+    expect(r.status).toBe(200);
+    const hits = r.data.results.filter((m: any) => m.content.includes(marker));
+    expect(hits.length).toBe(1);
+    expect(hits[0].channelId).toBe("#" + chName);
+    // 非 UUID channelId → 400
+    expect((await api(`/api/messages/search?q=${marker}&channelId=notuuid`, { cookie: ck })).status).toBe(400);
+  });
+
+  it("搜索筛选：since 时间下限；非法 since 400", async () => {
+    const marker = "zzt" + Date.now().toString(36);
+    await api("/api/messages/send", {
+      method: "POST",
+      cookie: ck,
+      body: { target: "#general", content: `${marker} 时间测试` },
+    });
+    const future = new Date(Date.now() + 3600_000).toISOString();
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const rf = await api(`/api/messages/search?q=${marker}&since=${encodeURIComponent(future)}`, { cookie: ck });
+    expect(rf.status).toBe(200);
+    expect(rf.data.results.some((m: any) => m.content.includes(marker))).toBe(false);
+    const rp = await api(`/api/messages/search?q=${marker}&since=${encodeURIComponent(past)}`, { cookie: ck });
+    expect(rp.status).toBe(200);
+    expect(rp.data.results.some((m: any) => m.content.includes(marker))).toBe(true);
+    expect((await api(`/api/messages/search?q=${marker}&since=garbage`, { cookie: ck })).status).toBe(400);
+  });
+
+  it("搜索筛选：无关键词可纯筛选；无任何条件 → 空结果", async () => {
+    const marker = "zzo" + Date.now().toString(36);
+    await api("/api/messages/send", {
+      method: "POST",
+      cookie: ck,
+      body: { target: "#general", content: `${marker} 仅筛选` },
+    });
+    // 无 q，仅 senderId 过滤
+    const r = await api(`/api/messages/search?senderId=${uid}&senderType=human`, { cookie: ck });
+    expect(r.status).toBe(200);
+    expect(r.data.results.some((m: any) => m.content.includes(marker))).toBe(true);
+    // 无 q 无任何筛选 → 空（不落库）
+    const blank = await api("/api/messages/search", { cookie: ck });
+    expect(blank.status).toBe(200);
+    expect(blank.data.results).toEqual([]);
   });
 
   // 搜索跳转定位（P1-12 修复）：客户端拿 id → locate 换 seq → /history?before=seq+1 回填居中

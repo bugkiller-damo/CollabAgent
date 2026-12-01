@@ -8,6 +8,7 @@ import {
 } from "../lib/agent-helpers.js";
 import { filterAuthorizedAttachmentIds } from "../lib/attachment-access.js";
 import { dmOtherMembers, isDmTarget, type Party, resolveDmTarget } from "../lib/dm.js";
+import { buildContentMatch } from "../lib/message-search.js";
 import { attachmentsJson } from "../lib/query-fragments.js";
 import { UUID_RE } from "../lib/tenant.js";
 import { handleAttachmentUpload } from "../lib/upload.js";
@@ -377,7 +378,12 @@ export async function agentMessageRoutes(app: FastifyInstance) {
     if (!q) return reply.status(400).send({ error: "query required" });
     const agent = await getAgent(app, agentId);
     if (!agent) return reply.status(404).send({ error: "agent not found" });
-    const params: any[] = [q, agent.server_id, agentId];
+    // ILIKE 子串匹配（'simple' 分词不切 CJK）；纯空白查询短路空结果
+    const match = buildContentMatch(q, 1);
+    if (!match) return { results: [], total: 0 };
+    const serverIdx = match.params.length + 1;
+    const agentIdx = match.params.length + 2;
+    const params: any[] = [...match.params, agent.server_id, agentId];
     let chFilter = "";
     if (channel) {
       // 2026-09-17 审计 F4 修复：同 send——候选集口径解析，防跨社区同名串号
@@ -388,7 +394,7 @@ export async function agentMessageRoutes(app: FastifyInstance) {
     }
     params.push(Number(limit) || 20);
     const result = await app.pg.query(
-      `SELECT m.id, m.content, m.seq, '#' || c.name as "channelId", m.created_at as time FROM messages m JOIN channels c ON c.id = m.channel_id LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.member_id = $3 AND cm.member_type = 'agent' WHERE c.server_id = $2 AND (c.type NOT IN ('private','dm') OR cm.member_id IS NOT NULL) AND to_tsvector('simple', m.content) @@ plainto_tsquery('simple', $1)${chFilter} ORDER BY m.created_at DESC LIMIT $${params.length}`,
+      `SELECT m.id, m.content, m.seq, '#' || c.name as "channelId", m.created_at as time FROM messages m JOIN channels c ON c.id = m.channel_id LEFT JOIN channel_members cm ON cm.channel_id = c.id AND cm.member_id = $${agentIdx} AND cm.member_type = 'agent' WHERE c.server_id = $${serverIdx} AND (c.type NOT IN ('private','dm') OR cm.member_id IS NOT NULL) AND ${match.clause}${chFilter} ORDER BY m.created_at DESC LIMIT $${params.length}`,
       params,
     );
     return { results: result.rows, total: result.rows.length };

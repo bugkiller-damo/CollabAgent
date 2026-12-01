@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { Channel } from "@collabagent/shared";
 import { Check, ChevronDown, Copy, Link2, LogOut, Pencil, Plus, Trash2, Users } from "@lucide/vue";
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -7,6 +8,7 @@ import { copyText } from "../../../lib/clipboard";
 import { channelPath, lastChannelKey } from "../../../lib/nav";
 import { useAuthStore, useChannelStore, useServerStore, useUiStore } from "../../../stores";
 import { toast } from "../../../stores/toastStore";
+import ConfirmDialog from "../../ConfirmDialog.vue";
 import CreateChannelModal from "../../channel/CreateChannelModal.vue";
 import Avatar from "../../ui/Avatar.vue";
 import IconButton from "../../ui/IconButton.vue";
@@ -27,6 +29,25 @@ interface PeopleItem {
   displayName: string;
   type: "human" | "agent";
   avatarUrl?: string | null;
+}
+
+interface AgentApiItem {
+  name: string;
+  display_name?: string;
+  avatar_url?: string | null;
+  server_id?: string | number;
+}
+
+interface HumanApiItem {
+  handle: string;
+  display_name?: string;
+  avatar_url?: string | null;
+}
+
+type ChannelItem = Channel & { type?: string; visibility?: string };
+
+function errMsg(e: unknown, fallback = "网络错误"): string {
+  return (e as { message?: string })?.message || fallback;
 }
 
 const channelStore = useChannelStore();
@@ -50,6 +71,8 @@ const renameValue = ref("");
 const renameBusy = ref(false);
 const leaveBusy = ref(false);
 const deleteBusy = ref(false);
+const confirmLeaveServer = ref(false);
+const confirmDeleteServer = ref(false);
 const linkCopied = ref(false);
 
 const activeServer = computed(() => serverStore.activeServer);
@@ -100,7 +123,7 @@ async function openPeoplePicker() {
   const list: PeopleItem[] = [];
   const sid = activeServerId.value;
   try {
-    const a = await apiGet<{ agents: any[] }>("/api/agents");
+    const a = await apiGet<{ agents: AgentApiItem[] }>("/api/agents");
     // agent 是 server 级记录：私信候选只列活跃 server 的 agent（跨 server 同名不混）
     for (const x of a.agents || []) {
       if (sid && String(x.server_id) !== sid) continue;
@@ -108,7 +131,7 @@ async function openPeoplePicker() {
     }
   } catch {}
   try {
-    const s = await apiGet<any>("/api/server/info", sid ? { serverId: sid } : undefined);
+    const s = await apiGet<{ humans?: HumanApiItem[] }>("/api/server/info", sid ? { serverId: sid } : undefined);
     for (const h of s.humans || []) {
       if (h.handle === user.value?.handle) continue;
       list.push({ handle: h.handle, displayName: h.display_name || h.handle, type: "human", avatarUrl: h.avatar_url });
@@ -123,12 +146,12 @@ function startDm(handle: string) {
   router.push("/dm/" + handle);
 }
 
-function isPriv(c: any): boolean {
+function isPriv(c: ChannelItem): boolean {
   return c.type === "private" || c.visibility === "private";
 }
 
-const publicChannels = computed(() => channels.value.filter((c: any) => !isPriv(c)));
-const privateChannels = computed(() => channels.value.filter((c: any) => isPriv(c)));
+const publicChannels = computed(() => channels.value.filter((c) => !isPriv(c)));
+const privateChannels = computed(() => channels.value.filter((c) => isPriv(c)));
 
 function rememberLast(name: string) {
   try {
@@ -138,7 +161,7 @@ function rememberLast(name: string) {
   }
 }
 
-function onSelectChannel(ch: any) {
+function onSelectChannel(ch: ChannelItem) {
   channelStore.setActiveChannel(ch.name);
   rememberLast(ch.name);
   uiStore.closeMobileDrawer();
@@ -154,11 +177,11 @@ function onCreated(name: string) {
   router.push(sid ? channelPath(sid, name) : "/channels/" + name);
 }
 
-async function joinChannel(ch: any) {
+async function joinChannel(ch: ChannelItem) {
   try {
     await channelStore.joinChannel(ch.id);
-  } catch (e: any) {
-    toast.error("加入频道失败：" + (e?.message || "网络错误"));
+  } catch (e: unknown) {
+    toast.error("加入频道失败：" + errMsg(e));
   }
 }
 
@@ -178,8 +201,8 @@ async function createInvite() {
   try {
     const r = await apiPost<{ token: string }>(`/api/orgs/${sid}/invites`, {});
     inviteLink.value = `${window.location.origin}/invite/${r.token}`;
-  } catch (e: any) {
-    toast.error("创建邀请链接失败：" + (e?.message || "网络错误"));
+  } catch (e: unknown) {
+    toast.error("创建邀请链接失败：" + errMsg(e));
   } finally {
     inviteBusy.value = false;
   }
@@ -202,40 +225,44 @@ async function submitRename() {
   try {
     await serverStore.renameServer(sid, name);
     serverMenuMode.value = "";
-  } catch (e: any) {
-    toast.error("重命名失败：" + (e?.message || "网络错误"));
+  } catch (e: unknown) {
+    toast.error("重命名失败：" + errMsg(e));
   } finally {
     renameBusy.value = false;
   }
 }
 
-async function submitLeave() {
+function submitLeave() {
+  if (!activeServer.value) return;
+  confirmLeaveServer.value = true;
+}
+
+async function doLeaveServer() {
   const s = activeServer.value;
+  confirmLeaveServer.value = false;
   if (!s) return;
-  if (!window.confirm(`确定退出「${s.name}」吗？`)) return;
   leaveBusy.value = true;
   try {
     await serverStore.leaveServer(s.id);
     showServerMenu.value = false;
     const next = serverStore.activeServerId;
     if (next) void router.push(channelPath(next, await channelStore.resolveLandingChannel(next)));
-  } catch (e: any) {
-    toast.error("退出失败：" + (e?.message || "网络错误"));
+  } catch (e: unknown) {
+    toast.error("退出失败：" + errMsg(e));
   } finally {
     leaveBusy.value = false;
   }
 }
 
-async function submitDelete() {
+function submitDelete() {
+  if (!activeServer.value) return;
+  confirmDeleteServer.value = true;
+}
+
+async function doDeleteServer() {
   const s = activeServer.value;
+  confirmDeleteServer.value = false;
   if (!s) return;
-  if (
-    !window.confirm(
-      `确定删除「${s.name}」吗？该服务器下的频道、消息、成员与邀请链接将一并清除，不可恢复。` +
-        (s.agentCount > 0 ? `\n注意：${s.agentCount} 个 agent 也将一并删除。` : ""),
-    )
-  )
-    return;
   deleteBusy.value = true;
   try {
     await serverStore.deleteServer(s.id);
@@ -243,8 +270,8 @@ async function submitDelete() {
     const next = serverStore.activeServerId;
     if (next) void router.push(channelPath(next, await channelStore.resolveLandingChannel(next)));
     else void router.push("/");
-  } catch (e: any) {
-    toast.error("删除失败：" + (e?.message || "网络错误"));
+  } catch (e: unknown) {
+    toast.error("删除失败：" + errMsg(e));
   } finally {
     deleteBusy.value = false;
   }
@@ -257,7 +284,7 @@ async function submitDelete() {
     <div v-if="activeServer" class="relative shrink-0 border-b border-gray-200 dark:border-gray-700">
       <button
         type="button"
-        class="flex w-full items-center justify-between gap-1 px-3 py-2.5 text-left hover:bg-gray-100 dark:hover:bg-gray-700/60"
+        class="flex h-12 w-full items-center justify-between gap-1 px-3 text-left hover:bg-gray-100 dark:hover:bg-gray-700/60"
         @click="openServerMenu"
       >
         <span class="min-w-0 truncate text-sm font-semibold text-ink">{{ activeServer.name }}</span>
@@ -461,5 +488,26 @@ async function submitDelete() {
 
     <AgentStatusBar />
     <CreateChannelModal v-if="showCreateChannel" :on-close="() => (showCreateChannel = false)" :on-created="onCreated" />
+    <ConfirmDialog
+      v-if="confirmLeaveServer && activeServer"
+      :title="`退出「${activeServer.name}」？`"
+      message="退出后将无法查看该服务器的频道与消息。"
+      confirm-label="退出"
+      danger
+      @confirm="doLeaveServer"
+      @cancel="confirmLeaveServer = false"
+    />
+    <ConfirmDialog
+      v-if="confirmDeleteServer && activeServer"
+      :title="`删除「${activeServer.name}」？`"
+      :message="
+        '该服务器下的频道、消息、成员与邀请链接将一并清除，不可恢复。' +
+        (activeServer.agentCount > 0 ? ` 注意：${activeServer.agentCount} 个 Agent 也将一并删除。` : '')
+      "
+      confirm-label="删除"
+      danger
+      @confirm="doDeleteServer"
+      @cancel="confirmDeleteServer = false"
+    />
   </div>
 </template>

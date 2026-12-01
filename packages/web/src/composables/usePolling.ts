@@ -20,7 +20,13 @@ export function startPolling(fn: () => void | Promise<void>, ms: number): { stop
   };
 
   timer = setInterval(() => {
-    void fn();
+    try {
+      void Promise.resolve(fn()).catch(() => {
+        /* 轮询单次失败由调用方自行处理，兜底防止 unhandled rejection */
+      });
+    } catch {
+      /* 同步异常兜底 */
+    }
   }, ms);
 
   return { stop };

@@ -25,7 +25,7 @@ export interface WebSocketLike {
   readyState: number;
   onopen: (() => void) | null;
   onmessage: ((ev: { data: string }) => void) | null;
-  onclose: (() => void) | null;
+  onclose: ((ev?: { code?: number; reason?: string }) => void) | null;
   onerror: ((ev?: unknown) => void) | null;
   send(data: string): void;
   close(): void;
@@ -40,6 +40,8 @@ export interface WsManagerOptions {
   onStatus?: (status: WsConnStatus, reconnectAttempt: number) => void;
   /** 连接建立。isReconnect=false 为首连；=true 为断线重连（调用方据此触发补拉） */
   onConnect?: (isReconnect: boolean) => void;
+  /** 服务端以 4001 拒绝鉴权（会话失效/被吊销）：停止重连并通知调用方清理登录态 */
+  onAuthError?: (code: number, reason?: string) => void;
   /** 测试注入：替换 WebSocket 构造 */
   createSocket?: (url: string) => WebSocketLike;
   minReconnectDelayMs?: number;
@@ -62,6 +64,7 @@ export function createWsManager(opts: WsManagerOptions): WsManager {
     onEvent,
     onStatus,
     onConnect,
+    onAuthError,
     minReconnectDelayMs = 1000,
     maxReconnectDelayMs = 30000,
     inboundWatchdogMs = 70000,
@@ -114,6 +117,8 @@ export function createWsManager(opts: WsManagerOptions): WsManager {
 
     const sock = createSocket(url);
     ws = sock;
+    // 握手阶段同样纳入看门狗：避免 socket 永久卡在 CONNECTING 无法触发重连
+    resetWatchdog();
 
     sock.onopen = () => {
       if (ws !== sock || !shouldConnect) return;
@@ -139,9 +144,20 @@ export function createWsManager(opts: WsManagerOptions): WsManager {
       }
     };
 
-    sock.onclose = () => {
+    sock.onclose = (ev) => {
       if (ws !== sock) return;
       ws = null;
+      if (watchdogTimer) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+      if (ev?.code === 4001) {
+        shouldConnect = false;
+        clearTimers();
+        emitStatus("disconnected");
+        onAuthError?.(4001, ev.reason);
+        return;
+      }
       hasDisconnected = true;
       if (shouldConnect) {
         scheduleReconnect();

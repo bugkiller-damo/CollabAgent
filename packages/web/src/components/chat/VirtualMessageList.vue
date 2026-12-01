@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useVirtualizer } from "@tanstack/vue-virtual";
 import { computed, nextTick, onMounted, ref, watch } from "vue";
+import DateDivider from "./DateDivider.vue";
 import MessageRow from "./MessageRow.vue";
 import PendingRow from "./PendingRow.vue";
 import type { ListItem } from "./types";
@@ -37,6 +38,7 @@ const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>(
     overscan: 10,
     getItemKey: (index: number) => {
       const it = props.items[index];
+      if (it.kind === "date") return it.key;
       return it.kind === "msg" ? it.data.id : it.data.tempId;
     },
   })),
@@ -49,11 +51,16 @@ function measureElement(el: unknown) {
   virtualizer.value.measureElement(el as HTMLDivElement | null);
 }
 
+function prevMsgAt(index: number) {
+  const prev = index > 0 ? props.items[index - 1] : undefined;
+  return prev?.kind === "msg" ? prev.data : undefined;
+}
+
 function scrollToEnd() {
   const len = props.items.length;
   if (len === 0) return;
   virtualizer.value.scrollToIndex(len - 1, { align: "end" });
-  nextTick(() => {
+  void nextTick().then(() => {
     const el = parentRef.value;
     if (el) el.scrollTop = el.scrollHeight;
   });
@@ -67,7 +74,7 @@ function maybeInitialScroll(len: number) {
     // watcher 的 !hid 分支补滚底，不会停在中途）
     if (props.highlightMsgId) return;
     stickToBottom.value = true;
-    nextTick(() => {
+    void nextTick().then(() => {
       scrollToEnd();
       requestAnimationFrame(scrollToEnd);
     });
@@ -90,7 +97,7 @@ watch(
   (len) => {
     maybeInitialScroll(len);
     if (len > prevCount.value && stickToBottom.value && !highlightPending.value) {
-      nextTick(() => {
+      void nextTick().then(() => {
         scrollToEnd();
         requestAnimationFrame(scrollToEnd);
       });
@@ -116,7 +123,7 @@ watch(
       // 父级 give-up 清了 hash：复位跟踪；仍处于钉底态时补一次滚底（初始滚底曾被抑制）
       if (didHighlight.value) didHighlight.value = undefined;
       else if (stickToBottom.value && items.length > 0) {
-        nextTick(() => {
+        void nextTick().then(() => {
           scrollToEnd();
           requestAnimationFrame(scrollToEnd);
         });
@@ -132,7 +139,7 @@ watch(
       stickToBottom.value = false;
       virtualizer.value.scrollToIndex(idx, { align: "center" });
       // 行高测量收敛后重滚一次校正位置（estimateSize 与实际行高有差）
-      nextTick(() => virtualizer.value.scrollToIndex(idx, { align: "center" }));
+      void nextTick().then(() => virtualizer.value.scrollToIndex(idx, { align: "center" }));
     }
   },
   { flush: "post", immediate: true },
@@ -156,24 +163,27 @@ watch(
         }"
         class="px-4 py-0.5"
       >
-        <MessageRow
-          v-if="items[vi.index].kind === 'msg'"
-          :msg="items[vi.index].data"
-          :channel-name="channelName"
-          :channel-id="channelId"
-          :prev-msg="vi.index > 0 && items[vi.index - 1].kind === 'msg' ? items[vi.index - 1].data : undefined"
-          :is-highlighted="
-            highlightMsgId !== undefined &&
-            items[vi.index].data.id === highlightMsgId &&
-            didHighlight === highlightMsgId
-          "
-        />
-        <PendingRow
-          v-else
-          :item="items[vi.index].data"
-          @retry="emit('retry', $event)"
-          @discard="emit('discard', $event)"
-        />
+        <template v-for="item in [items[vi.index]]" :key="String(vi.key)">
+          <DateDivider v-if="item.kind === 'date'" :label="item.label" />
+          <MessageRow
+            v-else-if="item.kind === 'msg'"
+            :msg="item.data"
+            :channel-name="channelName"
+            :channel-id="channelId"
+            :prev-msg="prevMsgAt(vi.index)"
+            :is-highlighted="
+              highlightMsgId !== undefined &&
+              item.data.id === highlightMsgId &&
+              didHighlight === highlightMsgId
+            "
+          />
+          <PendingRow
+            v-else
+            :item="item.data"
+            @retry="emit('retry', $event)"
+            @discard="emit('discard', $event)"
+          />
+        </template>
       </div>
     </div>
   </div>

@@ -5,6 +5,7 @@ import { useRouter } from "vue-router";
 import { readCsrf } from "../api";
 import EmptyState from "../components/EmptyState.vue";
 import PageHeader from "../components/layout/PageHeader.vue";
+import SegmentedControl from "../components/ui/SegmentedControl.vue";
 import { resolveNotificationRoute } from "../lib/notification-jump";
 import {
   NOTIFICATION_FALLBACK_ICON,
@@ -120,28 +121,14 @@ async function handleMarkAll() {
   <div class="flex min-h-0 flex-1 flex-col">
     <PageHeader title="动态" subtitle="提及、任务与提醒">
       <div class="flex items-center gap-2">
-        <div class="flex gap-1">
-          <button
-            type="button"
-            :class="[
-              'rounded-md px-2 py-1 text-xs',
-              filter === 'all' ? 'bg-gray-200 text-gray-900 dark:bg-gray-700 dark:text-white' : 'text-gray-500',
-            ]"
-            @click="filter = 'all'"
-          >
-            全部
-          </button>
-          <button
-            type="button"
-            :class="[
-              'rounded-md px-2 py-1 text-xs',
-              filter === 'unread' ? 'bg-gray-200 text-gray-900 dark:bg-gray-700 dark:text-white' : 'text-gray-500',
-            ]"
-            @click="filter = 'unread'"
-          >
-            未读
-          </button>
-        </div>
+        <SegmentedControl
+          :model-value="filter"
+          :options="[
+            { value: 'all', label: '全部' },
+            { value: 'unread', label: '未读' },
+          ]"
+          @update:model-value="filter = $event as 'all' | 'unread'"
+        />
         <button
           v-if="notificationStore.unreadCount > 0"
           type="button"

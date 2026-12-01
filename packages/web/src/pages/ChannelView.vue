@@ -8,6 +8,7 @@ import AgentProgressBar from "../components/agent/AgentProgressBar.vue";
 import PendingInterruptBanner from "../components/agent/PendingInterruptBanner.vue";
 import ChannelMembersPanel from "../components/channel/ChannelMembersPanel.vue";
 import ChannelSettingsModal from "../components/channel/ChannelSettingsModal.vue";
+import DateDivider from "../components/chat/DateDivider.vue";
 import MessageComposer, { type ComposerAttachment } from "../components/chat/MessageComposer.vue";
 import MessageRow from "../components/chat/MessageRow.vue";
 import PendingRow from "../components/chat/PendingRow.vue";
@@ -17,6 +18,7 @@ import EmptyState from "../components/EmptyState.vue";
 import PageHeader from "../components/layout/PageHeader.vue";
 import MessageSkeleton from "../components/skeleton/MessageSkeleton.vue";
 import IconButton from "../components/ui/IconButton.vue";
+import { buildMessageListItems } from "../lib/formatTime";
 import { channelPath, lastChannelKey, scopedChannelKey, tasksPath } from "../lib/nav";
 import {
   useAgentStore,
@@ -156,7 +158,7 @@ function giveUpHighlight(hid: string) {
   highlightGiveUpId.value = hid;
   if (route.hash === `#${hid}`) void router.replace({ path: route.path, query: route.query, hash: "" }).catch(() => {});
   stickToBottom.value = true;
-  nextTick(() => {
+  void nextTick().then(() => {
     pinToBottom();
     requestAnimationFrame(pinToBottom);
   });
@@ -185,7 +187,7 @@ watch(
     // 高亮待定（目标未定位且未 give-up）时让位：否则这里的 rAF 钉底会盖掉随后的居中滚动
     const hid = highlightMsgId.value;
     if (hid && didHighlightPlain.value !== hid && highlightGiveUpId.value !== hid) return;
-    nextTick(() => {
+    void nextTick().then(() => {
       pinToBottom();
       requestAnimationFrame(pinToBottom);
     });
@@ -195,7 +197,7 @@ watch(
 
 function scrollToBottom() {
   stickToBottom.value = true;
-  nextTick(() => {
+  void nextTick().then(() => {
     pinToBottom();
     requestAnimationFrame(pinToBottom);
   });
@@ -239,18 +241,15 @@ watch(
   { immediate: true },
 );
 
-// ---- 派生：空态 / 是否虚拟列表 / 列表项 ----
+// ---- 派生：空态 / 是否虚拟列表 / 列表项（含日期分隔线）----
 const isEmpty = computed(() => messages.value.length === 0 && pending.value.length === 0);
 const totalCount = computed(() => messages.value.length + pending.value.length);
 const useVirtual = computed(() => totalCount.value > VIRTUAL_THRESHOLD);
-const listItems = computed<ListItem[]>(() =>
-  useVirtual.value
-    ? [
-        ...messages.value.map((m) => ({ kind: "msg" as const, data: m })),
-        ...pending.value.map((p) => ({ kind: "pending" as const, data: p })),
-      ]
-    : [],
-);
+const listItems = computed<ListItem[]>(() => buildMessageListItems(messages.value, pending.value));
+function prevMsgAt(idx: number) {
+  const prev = idx > 0 ? listItems.value[idx - 1] : undefined;
+  return prev?.kind === "msg" ? prev.data : undefined;
+}
 
 // ---- P1-12：≤100 条普通分支的搜索跳转高亮——对齐 VirtualMessageList 同款机制：
 // 目标消息在列时滚动居中并给行打 is-highlighted（虚拟分支由 VirtualMessageList 内部自理）----
@@ -286,7 +285,7 @@ watch(
     didHighlightPlain.value = hid;
     // 定位在历史位置：解除钉底——否则下一条新消息到达时钉底 watcher 会把视图拽回最新
     stickToBottom.value = false;
-    nextTick(() => {
+    void nextTick().then(() => {
       scrollToHighlight(hid);
       requestAnimationFrame(() => scrollToHighlight(hid));
     });
@@ -438,23 +437,24 @@ function goGeneral() {
         @discard="discardPending"
       />
       <div v-else ref="containerRef" class="min-h-0 flex-1 space-y-1 overflow-y-auto p-4" @scroll.passive="onListScroll">
-        <MessageRow
-          v-for="(msg, idx) in messages"
-          :key="msg.id"
-          :msg="msg"
-          :channel-name="channelName"
-          :channel-id="currentChannel?.id"
-          :prev-msg="messages[idx - 1]"
-          :is-highlighted="didHighlightPlain === msg.id"
-          :data-msg-id="msg.id"
-        />
-        <PendingRow
-          v-for="m in pending"
-          :key="m.tempId"
-          :item="m"
-          @retry="retrySend"
-          @discard="discardPending"
-        />
+        <template v-for="(item, idx) in listItems" :key="item.kind === 'date' ? item.key : item.kind === 'msg' ? item.data.id : item.data.tempId">
+          <DateDivider v-if="item.kind === 'date'" :label="item.label" />
+          <MessageRow
+            v-else-if="item.kind === 'msg'"
+            :msg="item.data"
+            :channel-name="channelName"
+            :channel-id="currentChannel?.id"
+            :prev-msg="prevMsgAt(idx)"
+            :is-highlighted="didHighlightPlain === item.data.id"
+            :data-msg-id="item.data.id"
+          />
+          <PendingRow
+            v-else
+            :item="item.data"
+            @retry="retrySend"
+            @discard="discardPending"
+          />
+        </template>
       </div>
 
       <div class="border-t border-gray-200 p-4 dark:border-gray-700">

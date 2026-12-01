@@ -19,6 +19,23 @@ export function setTenantProvider(fn: (() => string | null) | null): void {
   tenantProvider = fn;
 }
 
+// ---- 401 会话失效拦截（§8.2 #2）----
+// AuthGuard / AppLayout 注册回调；与 tenantProvider 同构，避免 api 反向 import store/router 成环。
+let unauthorizedHandler: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
+const PASSWORD_MISMATCH_ERRORS = new Set(["旧密码不正确", "密码不正确"]);
+
+function shouldHandleUnauthorized(url: string, errMsg: string): boolean {
+  if (!url.startsWith("/api/")) return false;
+  if (url.startsWith("/api/auth/")) return false;
+  // /api/profile/change-password 与 /api/profile/deactivate 密码输错也返回 401，不属于会话失效
+  if (PASSWORD_MISMATCH_ERRORS.has(errMsg)) return false;
+  return true;
+}
+
 /**
  * W-A4：带 HTTP 状态码的错误（message 与原 plain Error 完全一致，全站 err?.message 消费方零影响）。
  * 用于按状态码分流：403 停轮询（MetricsDashboard）、后续 401 拦截登出（§8.2 #2）。
@@ -72,7 +89,11 @@ export async function apiClient<T = unknown>(url: string, options: FetchOptions 
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
-    throw new ApiError(res.status, (err as any).error || `HTTP ${res.status}`);
+    const errMsg = (err as any).error || `HTTP ${res.status}`;
+    if (res.status === 401 && shouldHandleUnauthorized(url, errMsg)) {
+      unauthorizedHandler?.();
+    }
+    throw new ApiError(res.status, errMsg);
   }
   return res.json();
 }
@@ -158,7 +179,11 @@ export function uploadAttachment(file: File, opts: UploadOptions = {}): Promise<
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve(data);
         } else {
-          reject(new ApiError(xhr.status, data?.error || xhr.statusText || `HTTP ${xhr.status}`));
+          const errMsg = data?.error || xhr.statusText || `HTTP ${xhr.status}`;
+          if (xhr.status === 401 && shouldHandleUnauthorized("/api/attachments/upload", errMsg)) {
+            unauthorizedHandler?.();
+          }
+          reject(new ApiError(xhr.status, errMsg));
         }
       });
     };

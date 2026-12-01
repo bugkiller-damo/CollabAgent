@@ -35,6 +35,9 @@ interface ThreadMsg {
   content: string;
   seq: number;
   time: string;
+  editedAt?: string;
+  edited_at?: string;
+  deleted?: boolean;
   // F4：线程消息附件（server /thread 端点与 WS agent:deliver 均已下发）
   attachments?: Attachment[];
 }
@@ -149,6 +152,35 @@ watch(liveReplies, (live) => {
   if (merged.length > 0) replies.value = [...prev, ...merged];
 });
 
+// 实时跟随 message:update / message:delete：同步线程父消息与回复列表中的编辑/删除
+watch(
+  () => messageStore.lastMutation,
+  (mut) => {
+    if (!mut) return;
+    if (mut.kind === "update" && typeof mut.content === "string") {
+      if (parent.value?.id === mut.id) {
+        parent.value = { ...parent.value, content: mut.content, editedAt: mut.editedAt };
+      }
+      if (replies.value.some((r) => r.id === mut.id)) {
+        replies.value = replies.value.map((r) =>
+          r.id === mut.id ? { ...r, content: mut.content!, editedAt: mut.editedAt } : r,
+        );
+      }
+      return;
+    }
+    if (mut.kind === "delete") {
+      if (parent.value?.id === mut.id) {
+        parent.value = { ...parent.value, content: "", deleted: true };
+      }
+      if (replies.value.some((r) => r.id === mut.id)) {
+        replies.value = mut.remove
+          ? replies.value.filter((r) => r.id !== mut.id)
+          : replies.value.map((r) => (r.id === mut.id ? { ...r, content: "", deleted: true } : r));
+      }
+    }
+  },
+);
+
 // F4：透传 attachmentIds——server /send 已支持 threadId+附件同事务，此处此前只缺接线；
 // 空文本+有附件允许发送（composer 的 canSend 口径与频道/DM 一致）
 async function handleSend(content: string, attachmentIds: string[]) {
@@ -236,9 +268,14 @@ function openSender(msg: { senderHandle?: string }) {
           <span class="text-xs text-muted" :title="localeString(parent.time)">
             {{ formatTime(parent.time) }}
           </span>
+          <span v-if="parent.editedAt || parent.edited_at" class="text-xs text-muted">(已编辑)</span>
         </div>
-        <MarkdownContent :content="parent.content" />
-        <AttachmentView v-if="parent.attachments && parent.attachments.length > 0" :attachments="parent.attachments" />
+        <p v-if="parent.deleted" class="text-sm italic text-muted">该消息已删除</p>
+        <MarkdownContent v-else :content="parent.content" />
+        <AttachmentView
+          v-if="!parent.deleted && parent.attachments && parent.attachments.length > 0"
+          :attachments="parent.attachments"
+        />
       </div>
 
       <div v-if="replies.length > 0" class="flex items-center gap-2">
@@ -268,9 +305,14 @@ function openSender(msg: { senderHandle?: string }) {
             <span class="text-xs text-muted" :title="localeString(msg.time)">
               {{ formatTime(msg.time) }}
             </span>
+            <span v-if="msg.editedAt || msg.edited_at" class="text-xs text-muted">(已编辑)</span>
           </div>
-          <MarkdownContent :content="msg.content" />
-          <AttachmentView v-if="msg.attachments && msg.attachments.length > 0" :attachments="msg.attachments" />
+          <p v-if="msg.deleted" class="text-sm italic text-muted">该消息已删除</p>
+          <MarkdownContent v-else :content="msg.content" />
+          <AttachmentView
+            v-if="!msg.deleted && msg.attachments && msg.attachments.length > 0"
+            :attachments="msg.attachments"
+          />
         </div>
       </div>
 

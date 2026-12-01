@@ -69,6 +69,7 @@ function useRouteTitle(pathname: string): { title: string; subtitle: string } {
   if (pathname === "/search") return { title: "搜索", subtitle: "" };
   if (pathname.startsWith("/computers")) return { title: "计算机", subtitle: "" };
   if (pathname.startsWith("/settings/profile")) return { title: "个人资料", subtitle: "设置" };
+  if (pathname.startsWith("/settings/server")) return { title: "服务器资料", subtitle: "设置" };
   if (pathname.startsWith("/settings/security")) return { title: "安全与账户", subtitle: "设置" };
   if (pathname.startsWith("/settings/integrations")) return { title: "集成", subtitle: "设置" };
   if (pathname.startsWith("/settings/notifications")) return { title: "通知", subtitle: "设置" };
@@ -259,6 +260,11 @@ const wsManager = initWsManager({
   url: window.location.origin.replace(/^http/, "ws") + "/ws",
   onEvent: dispatchWsEvent,
   onStatus: (status, attempt) => uiStore.setWsStatus(status, attempt),
+  onAuthError: () => {
+    if (!authStore.isAuthenticated) return;
+    authStore.clearSession();
+    void router.replace({ path: "/login", query: { expired: "1" } });
+  },
   onConnect: (isReconnect) => {
     if (isReconnect) void messageStore.backfillAll();
     void messageStore.flushAllPending();
@@ -301,25 +307,19 @@ watch([() => uiStore.terminalAgent, () => channelStore.activeChannelName], ([nam
     </div>
 
     <main class="flex min-w-0 flex-1 flex-col pb-[calc(4rem+env(safe-area-inset-bottom))] lg:pb-0">
-      <header class="flex h-12 items-center gap-3 border-b border-gray-200 bg-white px-4 dark:border-gray-700 dark:bg-gray-800">
-        <IconButton label="打开菜单" tooltip="菜单" class="lg:hidden" @click="uiStore.openMobileDrawer()">
+      <header class="flex h-12 items-center gap-3 border-b border-gray-200 bg-white px-4 lg:hidden dark:border-gray-700 dark:bg-gray-800">
+        <IconButton label="打开菜单" tooltip="菜单" @click="uiStore.openMobileDrawer()">
           <Menu class="h-5 w-5" />
         </IconButton>
 
-        <div class="min-w-0 flex-1 lg:hidden">
+        <div class="min-w-0 flex-1">
           <div v-if="routeTitle.title" class="flex flex-col">
-            <span class="truncate text-sm font-semibold text-ink">{{ routeTitle.title }}</span>
+            <span class="flex items-center gap-1 text-sm font-semibold text-ink">
+              <span class="truncate">{{ routeTitle.title }}</span>
+              <Lock v-if="isPrivateChannel" class="h-3.5 w-3.5 shrink-0 text-amber-500" aria-label="私有频道" />
+            </span>
             <span v-if="routeTitle.subtitle" class="truncate text-xs text-muted">{{ routeTitle.subtitle }}</span>
           </div>
-        </div>
-
-        <div class="hidden lg:flex lg:min-w-0 lg:flex-1 lg:items-center lg:gap-2">
-          <span v-if="routeTitle.subtitle" class="truncate text-sm text-muted">{{ routeTitle.subtitle }}</span>
-          <span v-if="routeTitle.subtitle && routeTitle.title" class="shrink-0 text-gray-300 dark:text-gray-600">/</span>
-          <span class="truncate text-sm font-semibold text-ink">{{ routeTitle.title }}</span>
-          <span v-if="isPrivateChannel" class="text-amber-500" aria-label="私有频道">
-            <Lock class="h-3.5 w-3.5" />
-          </span>
         </div>
       </header>
 

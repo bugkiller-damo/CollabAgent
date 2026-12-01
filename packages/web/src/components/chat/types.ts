@@ -23,4 +23,7 @@ export interface PendingItem {
   failReason?: string;
 }
 
-export type ListItem = { kind: "msg"; data: any } | { kind: "pending"; data: PendingItem };
+export type ListItem =
+  | { kind: "date"; key: string; label: string }
+  | { kind: "msg"; data: any }
+  | { kind: "pending"; data: PendingItem };

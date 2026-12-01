@@ -58,7 +58,7 @@ function useCountUp(targetFn: () => number, duration = 600): Ref<number> {
 }
 
 const Sparkline = defineComponent({
-  name: "Sparkline",
+  name: "MetricSparkline",
   props: {
     data: { type: Array as PropType<number[]>, required: true },
     color: { type: String, required: true },

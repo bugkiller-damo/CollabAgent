@@ -1,18 +1,20 @@
 <script setup lang="ts">
 import { type AgentPresence, composePresence, normalizeRuntimeId, PRESENCE_LABEL } from "@collabagent/shared";
-import { Check, Crown, UserPlus, X } from "@lucide/vue";
-import { computed, onMounted, ref, watch } from "vue";
+import { Crown, MoreHorizontal, UserMinus, UserPlus } from "@lucide/vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
-import { apiClient, apiGet, apiPost } from "../api";
+import { apiClient, apiGet } from "../api";
 import ConfirmDialog from "../components/ConfirmDialog.vue";
 import EmptyState from "../components/EmptyState.vue";
 import PageHeader from "../components/layout/PageHeader.vue";
 import SidebarSection from "../components/layout/SidebarSection.vue";
 import MemberProfileBody from "../components/people/MemberProfileBody.vue";
+import PeopleInviteModal from "../components/people/PeopleInviteModal.vue";
 import Avatar from "../components/ui/Avatar.vue";
+import Button from "../components/ui/Button.vue";
 import Input from "../components/ui/Input.vue";
+import SegmentedControl from "../components/ui/SegmentedControl.vue";
 import { LG_QUERY, useMediaQuery } from "../composables";
-import { copyText } from "../lib/clipboard";
 import { runtimeCatalog, useAgentStore, useAuthStore, useChannelStore, useServerStore, useUiStore } from "../stores";
 import { toast } from "../stores/toastStore";
 
@@ -46,14 +48,6 @@ interface Member {
   display_name?: string;
   avatar_url?: string;
 }
-interface Invite {
-  token: string;
-  role: string;
-  max_uses: number | null;
-  uses: number;
-  expires_at: string | null;
-  revoked_at: string | null;
-}
 
 const route = useRoute();
 const uiStore = useUiStore();
@@ -67,97 +61,23 @@ const agents = ref<Agent[]>([]);
 const members = ref<Member[]>([]);
 const loaded = ref(false);
 const query = ref("");
+const kind = ref<"all" | "human" | "agent">("all");
 
 // ---- server 成员管理（融合自原设置页 WorkspaceMembers）----
 // 数据源 /api/orgs/:id/members（成员可读，返回 role+user_id+avatar_url）；
 // 移除/转让/邀请链接管理是 owner-only（后端 isOrgOwner 门禁，前端仅 owner 展示）。
 const isServerOwner = computed(() => serverStore.activeServer?.role === "owner");
-const invites = ref<Invite[]>([]);
-const invitePanelOpen = ref(false);
-const addHandle = ref("");
-const addBusy = ref(false);
-const inviteBusy = ref(false);
-const copiedToken = ref("");
+const inviteOpen = ref(false);
 const removeTarget = ref<Member | null>(null);
 const transferTarget = ref<Member | null>(null);
+const kickTarget = ref<Agent | null>(null);
 const actionBusy = ref(false);
 
-const activeInvites = computed(() => invites.value.filter((i) => !i.revoked_at));
+// 行尾「更多操作」弹出层：同一时刻只开一个，key 前缀区分人类/Agent 行
+const menuKey = ref<string | null>(null);
 
-function roleLabel(r: string) {
-  return r === "owner" ? "所有者" : "成员";
-}
-
-function loadInvites(sid: string) {
-  if (!isServerOwner.value) {
-    invites.value = [];
-    return;
-  }
-  apiGet<{ invites: Invite[] }>(`/api/orgs/${sid}/invites`)
-    .then((d) => {
-      invites.value = d.invites || [];
-    })
-    .catch(() => {
-      invites.value = [];
-    });
-}
-
-async function addMember() {
-  const sid = serverStore.activeServerId;
-  const handle = addHandle.value.trim().replace(/^@/, "");
-  if (!sid || !handle || addBusy.value) return;
-  addBusy.value = true;
-  try {
-    await apiPost(`/api/orgs/${sid}/members`, { handle });
-    addHandle.value = "";
-    toast.success(`已添加 @${handle}`);
-    void loadMembers(sid);
-  } catch (e: any) {
-    toast.error(e?.message || "添加失败");
-  } finally {
-    addBusy.value = false;
-  }
-}
-
-async function createInvite() {
-  const sid = serverStore.activeServerId;
-  if (!sid || inviteBusy.value) return;
-  inviteBusy.value = true;
-  try {
-    await apiPost(`/api/orgs/${sid}/invites`, { expiresInDays: 7 });
-    loadInvites(sid);
-  } catch (e: any) {
-    toast.error(e?.message || "生成失败");
-  } finally {
-    inviteBusy.value = false;
-  }
-}
-
-function inviteUrl(token: string) {
-  return `${window.location.origin}/register?invite=${token}`;
-}
-
-async function copyInvite(token: string) {
-  try {
-    await copyText(inviteUrl(token));
-    copiedToken.value = token;
-    setTimeout(() => {
-      copiedToken.value = "";
-    }, 2000);
-  } catch {
-    toast.error("复制失败");
-  }
-}
-
-async function revokeInvite(token: string) {
-  const sid = serverStore.activeServerId;
-  if (!sid) return;
-  try {
-    await apiClient(`/api/orgs/${sid}/invites/${token}`, { method: "DELETE" });
-    loadInvites(sid);
-  } catch (e: any) {
-    toast.error(e?.message || "吊销失败");
-  }
+function errMsg(e: unknown, fallback: string): string {
+  return (e as { message?: string })?.message || fallback;
 }
 
 async function confirmRemove() {
@@ -170,8 +90,8 @@ async function confirmRemove() {
     await apiClient(`/api/orgs/${sid}/members/${m.user_id}`, { method: "DELETE" });
     toast.success(`已移除 @${m.handle}`);
     void loadMembers(sid);
-  } catch (e: any) {
-    toast.error(e?.message || "移除失败");
+  } catch (e: unknown) {
+    toast.error(errMsg(e, "移除失败"));
   } finally {
     actionBusy.value = false;
   }
@@ -190,8 +110,8 @@ async function confirmTransfer() {
     toast.success(`已将所有权转让给 @${m.handle}`);
     void loadMembers(sid);
     void serverStore.fetchOrgs();
-  } catch (e: any) {
-    toast.error(e?.message || "转让失败");
+  } catch (e: unknown) {
+    toast.error(errMsg(e, "转让失败"));
   } finally {
     actionBusy.value = false;
   }
@@ -212,8 +132,8 @@ function loadMembers(sid: string) {
     .then((d) => {
       members.value = d.members || [];
     })
-    .catch((err: any) => {
-      membersError.value = err?.message || "网络错误";
+    .catch((err: unknown) => {
+      membersError.value = errMsg(err, "网络错误");
     });
 }
 
@@ -227,19 +147,37 @@ async function load() {
       const all = a.agents || [];
       agents.value = sid ? all.filter((x) => String(x.server_id) === sid) : all;
     })
-    .catch((err: any) => {
-      agentsError.value = err?.message || "网络错误";
+    .catch((err: unknown) => {
+      agentsError.value = errMsg(err, "网络错误");
     });
   const membersReq = sid ? loadMembers(sid) : Promise.resolve();
-  loadInvites(sid || "");
   await Promise.all([agentsReq, membersReq]);
 }
 
 onMounted(async () => {
+  document.addEventListener("mousedown", onDocMousedown);
+  document.addEventListener("keydown", onDocKeydown);
   await load();
   loaded.value = true;
   openFromQuery();
 });
+
+onBeforeUnmount(() => {
+  document.removeEventListener("mousedown", onDocMousedown);
+  document.removeEventListener("keydown", onDocKeydown);
+});
+
+// 「更多操作」弹出层：点击行外任意处 / Esc 关闭（行内点击不触发外侧判定）
+function onDocMousedown(e: MouseEvent) {
+  if (!menuKey.value) return;
+  const t = e.target as HTMLElement | null;
+  if (t?.closest?.("[data-row-menu]")) return;
+  menuKey.value = null;
+}
+
+function onDocKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape") menuKey.value = null;
+}
 
 // 切 server 后成员语境整体更换，重拉
 watch(
@@ -291,6 +229,12 @@ function matchesQuery(display: string, handle: string): boolean {
 const filteredAgents = computed(() => agents.value.filter((a) => matchesQuery(a.display_name || a.name, a.name)));
 const filteredMembers = computed(() => members.value.filter((m) => matchesQuery(m.display_name || m.handle, m.handle)));
 
+const kindOptions = computed(() => [
+  { value: "all", label: "全部", count: filteredMembers.value.length + filteredAgents.value.length },
+  { value: "human", label: "人类", count: filteredMembers.value.length },
+  { value: "agent", label: "Agent", count: filteredAgents.value.length },
+]);
+
 interface AgentComputerGroup {
   key: string;
   title: string;
@@ -331,9 +275,13 @@ const loadFailed = computed(
 const empty = computed(
   () => loaded.value && agents.value.length === 0 && members.value.length === 0 && !anyError.value,
 );
-const filterEmpty = computed(
-  () => loaded.value && !empty.value && filteredAgents.value.length === 0 && filteredMembers.value.length === 0,
-);
+// 过滤空态按当前 kind 判定：只看会渲染的那一侧（kind=human 时无匹配人类即空）
+const filterEmpty = computed(() => {
+  if (!loaded.value || empty.value) return false;
+  const a = kind.value !== "human" ? filteredAgents.value.length : 0;
+  const m = kind.value !== "agent" ? filteredMembers.value.length : 0;
+  return a === 0 && m === 0;
+});
 
 const selectedHandle = computed(() => uiStore.profileTarget?.handle || "");
 
@@ -355,6 +303,12 @@ function canKick(a: Agent): boolean {
   return isServerOwner.value && !!a.user_id && a.user_id !== authStore.user?.id;
 }
 
+function confirmKick() {
+  const a = kickTarget.value;
+  kickTarget.value = null;
+  if (a) void kickAgent(a);
+}
+
 async function kickAgent(a: Agent) {
   const sid = serverStore.activeServerId;
   if (!sid || !canKick(a)) return;
@@ -363,8 +317,8 @@ async function kickAgent(a: Agent) {
     await apiClient(`/api/orgs/${sid}/agents/${a.id}`, { method: "DELETE" });
     agents.value = agents.value.filter((x) => x.id !== a.id);
     toast.success(`@${a.name} 已移出服务器`);
-  } catch (err: any) {
-    toast.error(err?.message || "移出失败");
+  } catch (err: unknown) {
+    toast.error(errMsg(err, "移出失败"));
   } finally {
     kickingId.value = null;
   }
@@ -375,11 +329,15 @@ const footerLabel = computed(() => `${members.value.length} 位成员 · ${agent
 
 <template>
   <div class="flex min-h-0 flex-1 flex-col">
-    <PageHeader title="成员" subtitle="工作区里的人与 Agent" />
+    <PageHeader title="成员" :subtitle="footerLabel">
+      <Button v-if="isServerOwner" size="sm" @click="inviteOpen = true">
+        <UserPlus class="mr-1 h-3.5 w-3.5" />邀请成员
+      </Button>
+    </PageHeader>
 
     <div class="flex min-h-0 flex-1">
       <div
-        class="flex min-h-0 w-full flex-col border-line lg:w-80 lg:shrink-0 lg:border-r"
+        class="flex min-h-0 w-full flex-col border-line lg:w-[22rem] lg:shrink-0 lg:border-r"
       >
         <div class="border-b border-gray-200 p-2 dark:border-gray-700">
           <Input
@@ -388,10 +346,25 @@ const footerLabel = computed(() => `${members.value.length} 位成员 · ${agent
             :value="query"
             @input="query = ($event.target as HTMLInputElement).value"
           />
+          <SegmentedControl
+            :model-value="kind"
+            :options="kindOptions"
+            block
+            class="mt-2"
+            @update:model-value="kind = $event as 'all' | 'human' | 'agent'"
+          />
         </div>
 
         <div class="min-h-0 flex-1 overflow-y-auto p-2">
-          <p v-if="!loaded" class="py-8 text-center text-sm text-muted">加载中…</p>
+          <div v-if="!loaded" class="animate-pulse space-y-2 p-1">
+            <div v-for="i in 5" :key="i" class="flex items-center gap-2 px-2 py-2">
+              <div class="h-8 w-8 shrink-0 rounded-full bg-raised" />
+              <div class="min-w-0 flex-1 space-y-1.5">
+                <div class="h-3 w-24 rounded bg-raised" />
+                <div class="h-2.5 w-36 rounded bg-raised" />
+              </div>
+            </div>
+          </div>
           <!-- P1-11：加载失败显示错误态 + 重试，不再伪装成「还没有成员」 -->
           <EmptyState
             v-else-if="loadFailed"
@@ -418,11 +391,81 @@ const footerLabel = computed(() => `${members.value.length} 位成员 · ${agent
               {{ agentsError ? "Agent 列表" : "" }}{{ agentsError && membersError ? "、" : "" }}{{ membersError ? "成员列表" : "" }}
               加载失败（{{ anyError }}），当前显示可能不完整
             </p>
-            <div class="mb-3">
-              <div class="mb-1 flex items-center justify-between px-2">
-                <span class="text-xs font-semibold uppercase tracking-wider text-muted">Agent</span>
-                <span class="text-[10px] tabular-nums text-muted">{{ filteredAgents.length }}</span>
+
+            <section v-if="kind !== 'agent'">
+              <h3 class="flex items-center justify-between px-2 pb-1 pt-3 text-xs font-medium text-muted">
+                人类 <span class="tabular-nums">{{ filteredMembers.length }}</span>
+              </h3>
+              <p v-if="filteredMembers.length === 0" class="px-2 text-xs text-muted">没有匹配的成员</p>
+              <div v-for="m in filteredMembers" :key="m.user_id" class="group relative flex items-center" data-row-menu>
+                <button
+                  type="button"
+                  :class="[
+                    'flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-2 text-left text-sm transition-colors',
+                    selectedHandle === m.handle
+                      ? 'bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'
+                      : 'text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-800',
+                  ]"
+                  @click="openPerson(m.handle)"
+                >
+                  <Avatar :name="m.display_name || m.handle" :src="m.avatar_url" size="sm" />
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5">
+                      <span class="truncate font-medium">{{ m.display_name || m.handle }}</span>
+                      <span
+                        v-if="m.user_id === authStore.user?.id"
+                        class="shrink-0 rounded bg-raised px-1 text-[10px] text-muted"
+                      >
+                        我
+                      </span>
+                      <span v-if="m.role === 'owner'" class="shrink-0" title="所有者">
+                        <Crown class="h-3 w-3 text-amber-500" aria-label="所有者" />
+                      </span>
+                    </div>
+                    <p class="truncate text-[11px] text-muted">@{{ m.handle }}</p>
+                  </div>
+                </button>
+                <!-- owner 行内管理：转让所有权 / 移除成员（owner 行不可操作） -->
+                <button
+                  v-if="isServerOwner && m.role !== 'owner'"
+                  type="button"
+                  :class="[
+                    'mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-gray-400 transition-opacity hover:bg-gray-200 hover:text-gray-700 dark:hover:bg-gray-700 dark:hover:text-gray-200',
+                    menuKey === 'h:' + m.user_id
+                      ? 'opacity-100'
+                      : 'opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus-visible:opacity-100',
+                  ]"
+                  aria-label="更多操作"
+                  @click="menuKey = menuKey === 'h:' + m.user_id ? null : 'h:' + m.user_id"
+                >
+                  <MoreHorizontal class="h-4 w-4" />
+                </button>
+                <div
+                  v-if="menuKey === 'h:' + m.user_id"
+                  class="absolute right-1 top-full z-20 mt-1 w-44 rounded-md border border-line bg-white py-1 shadow-lg dark:bg-gray-800"
+                >
+                  <button
+                    type="button"
+                    class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm hover:bg-gray-100 dark:hover:bg-gray-700"
+                    @click="transferTarget = m; menuKey = null"
+                  >
+                    <Crown class="h-3.5 w-3.5" /> 转让所有权
+                  </button>
+                  <button
+                    type="button"
+                    class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-red-600 hover:bg-gray-100 dark:text-red-400 dark:hover:bg-gray-700"
+                    @click="removeTarget = m; menuKey = null"
+                  >
+                    <UserMinus class="h-3.5 w-3.5" /> 移出服务器
+                  </button>
+                </div>
               </div>
+            </section>
+
+            <section v-if="kind !== 'human'">
+              <h3 class="flex items-center justify-between px-2 pb-1 pt-3 text-xs font-medium text-muted">
+                Agent <span class="tabular-nums">{{ filteredAgents.length }}</span>
+              </h3>
               <p v-if="filteredAgents.length === 0" class="mb-1 px-2 text-xs text-muted">没有匹配的 Agent</p>
               <SidebarSection
                 v-for="g in agentComputerGroups"
@@ -432,190 +475,97 @@ const footerLabel = computed(() => `${members.value.length} 位成员 · ${agent
                 :count="g.agents.length"
                 class-name="mb-2"
               >
-                <p class="mb-1 px-2 text-[10px] text-muted">
-                  <span :class="g.online ? 'text-green-500' : 'text-muted'">{{ g.online ? "在线" : "离线" }}</span>
-                  · {{ g.subtitle }}
-                </p>
-                <div v-for="a in g.agents" :key="a.id" class="group flex items-center">
+                <template #action>
+                  <span class="flex items-center gap-1 pr-1 text-[10px] text-muted" :title="g.subtitle">
+                    <span :class="['h-1.5 w-1.5 rounded-full', g.online ? 'bg-green-500' : 'bg-gray-400']" />
+                    {{ g.online ? "在线" : "离线" }}
+                  </span>
+                </template>
+                <div v-for="a in g.agents" :key="a.id" class="group relative flex items-center" data-row-menu>
                   <button
                     type="button"
+                    :title="a.description || undefined"
                     :class="[
-                      'flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm',
+                      'flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-2 text-left text-sm transition-colors',
                       selectedHandle === a.name
-                        ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300'
-                        : 'text-gray-700 hover:bg-gray-200 dark:text-gray-200 dark:hover:bg-gray-700',
+                        ? 'bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'
+                        : 'text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-800',
                     ]"
                     @click="openPerson(a.name)"
                   >
-                    <span :class="['h-2 w-2 shrink-0 rounded-full', statusFor(a).dot]" />
-                    <Avatar :name="a.display_name || a.name" :src="a.avatar_url" size="sm" />
+                    <span class="relative shrink-0">
+                      <Avatar :name="a.display_name || a.name" :src="a.avatar_url" size="sm" />
+                      <span
+                        :class="[
+                          'absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white dark:ring-gray-900',
+                          statusFor(a).dot,
+                        ]"
+                      />
+                    </span>
                     <div class="min-w-0 flex-1">
                       <div class="flex items-center justify-between gap-2">
                         <span class="truncate font-medium">{{ a.display_name || a.name }}</span>
                         <span :class="['shrink-0 text-[10px]', statusFor(a).cls]">{{ statusFor(a).text }}</span>
                       </div>
-                      <p class="truncate font-mono text-[11px] text-muted">@{{ a.name }}</p>
-                      <p v-if="a.description" class="truncate text-[11px] text-gray-500">{{ a.description }}</p>
-                      <p class="truncate text-[11px] text-muted">{{ runtimeLine(a) }}</p>
+                      <p class="truncate text-[11px] text-muted">@{{ a.name }} · {{ runtimeLine(a) }}</p>
                     </div>
                   </button>
                   <!-- server owner 可移出他人 agent（踢出而非销毁，重指属主自有 server） -->
                   <button
                     v-if="canKick(a)"
                     type="button"
-                    class="ml-1 hidden shrink-0 rounded-md px-1.5 py-1 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50 group-hover:block dark:text-red-400 dark:hover:bg-red-900/30"
-                    :disabled="kickingId === a.id"
-                    title="移出服务器（agent 回到属主自有的服务器，不会被删除）"
-                    @click="kickAgent(a)"
+                    :class="[
+                      'mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-gray-400 transition-opacity hover:bg-gray-200 hover:text-gray-700 dark:hover:bg-gray-700 dark:hover:text-gray-200',
+                      menuKey === 'a:' + a.id
+                        ? 'opacity-100'
+                        : 'opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus-visible:opacity-100',
+                    ]"
+                    aria-label="更多操作"
+                    @click="menuKey = menuKey === 'a:' + a.id ? null : 'a:' + a.id"
                   >
-                    {{ kickingId === a.id ? "移出中…" : "移出" }}
+                    <MoreHorizontal class="h-4 w-4" />
                   </button>
+                  <div
+                    v-if="menuKey === 'a:' + a.id"
+                    class="absolute right-1 top-full z-20 mt-1 w-44 rounded-md border border-line bg-white py-1 shadow-lg dark:bg-gray-800"
+                  >
+                    <button
+                      type="button"
+                      class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-red-600 hover:bg-gray-100 dark:text-red-400 dark:hover:bg-gray-700"
+                      @click="kickTarget = a; menuKey = null"
+                    >
+                      <UserMinus class="h-3.5 w-3.5" /> 移出服务器
+                    </button>
+                  </div>
                 </div>
               </SidebarSection>
-            </div>
-
-            <SidebarSection title="成员" persist-key="people.page.humans" :count="filteredMembers.length">
-              <template v-if="isServerOwner" #action>
-                <button
-                  type="button"
-                  class="rounded-md p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-700 dark:hover:bg-gray-700 dark:hover:text-gray-200"
-                  :class="invitePanelOpen && 'bg-gray-200 text-gray-700 dark:bg-gray-700 dark:text-gray-200'"
-                  title="邀请 / 添加成员"
-                  @click="invitePanelOpen = !invitePanelOpen"
-                >
-                  <UserPlus class="h-3.5 w-3.5" />
-                </button>
-              </template>
-
-              <!-- owner 邀请面板：handle 直拉 + 邀请链接 CRUD（融合自原设置页） -->
-              <div
-                v-if="isServerOwner && invitePanelOpen"
-                class="mb-2 space-y-2 rounded-md border border-gray-200 bg-gray-50 p-2 dark:border-gray-700 dark:bg-gray-800/60"
-              >
-                <div>
-                  <p class="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted">按 handle 添加</p>
-                  <div class="flex items-center gap-1.5">
-                    <input
-                      v-model="addHandle"
-                      type="text"
-                      placeholder="@handle"
-                      class="min-w-0 flex-1 rounded border border-gray-300 bg-white px-2 py-1 text-xs text-gray-900 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
-                      @keydown.enter="addMember"
-                    />
-                    <button
-                      type="button"
-                      class="shrink-0 rounded bg-blue-600 px-2 py-1 text-xs text-white hover:bg-blue-700 disabled:opacity-50"
-                      :disabled="addBusy || !addHandle.trim()"
-                      @click="addMember"
-                    >
-                      {{ addBusy ? "…" : "添加" }}
-                    </button>
-                  </div>
-                </div>
-                <div class="border-t border-gray-200 pt-2 dark:border-gray-700">
-                  <div class="mb-1 flex items-center justify-between">
-                    <p class="text-[10px] font-semibold uppercase tracking-wider text-muted">邀请链接</p>
-                    <button
-                      type="button"
-                      class="rounded px-1.5 py-0.5 text-[11px] text-blue-600 hover:bg-blue-50 disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
-                      :disabled="inviteBusy"
-                      @click="createInvite"
-                    >
-                      {{ inviteBusy ? "生成中…" : "生成链接" }}
-                    </button>
-                  </div>
-                  <div
-                    v-for="inv in activeInvites"
-                    :key="inv.token"
-                    class="mb-1 flex items-center gap-1.5 rounded bg-white p-1.5 dark:bg-gray-900"
-                  >
-                    <code class="min-w-0 flex-1 truncate text-[10px] text-gray-600 dark:text-gray-300">{{ inviteUrl(inv.token) }}</code>
-                    <span class="shrink-0 text-[10px] text-muted">
-                      {{ inv.uses }}{{ inv.max_uses != null ? "/" + inv.max_uses : "" }} 次
-                    </span>
-                    <button
-                      type="button"
-                      class="shrink-0 rounded px-1 py-0.5 text-[10px] text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800"
-                      :title="copiedToken === inv.token ? '已复制' : '复制'"
-                      @click="copyInvite(inv.token)"
-                    >
-                      <Check v-if="copiedToken === inv.token" class="inline h-3 w-3" />
-                      <template v-else>复制</template>
-                    </button>
-                    <button
-                      type="button"
-                      class="shrink-0 rounded px-1 py-0.5 text-[10px] text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30"
-                      title="吊销"
-                      @click="revokeInvite(inv.token)"
-                    >
-                      <X class="h-3 w-3" />
-                    </button>
-                  </div>
-                  <p v-if="activeInvites.length === 0" class="text-[10px] text-muted">还没有有效的邀请链接</p>
-                </div>
-              </div>
-
-              <p v-if="filteredMembers.length === 0" class="px-2 text-xs text-muted">没有匹配的成员</p>
-              <div v-for="m in filteredMembers" :key="m.user_id" class="group flex items-center">
-                <button
-                  type="button"
-                  :class="[
-                    'flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm',
-                    selectedHandle === m.handle
-                      ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300'
-                      : 'text-gray-700 hover:bg-gray-200 dark:text-gray-200 dark:hover:bg-gray-700',
-                  ]"
-                  @click="openPerson(m.handle)"
-                >
-                  <Avatar :name="m.display_name || m.handle" :src="m.avatar_url" size="sm" />
-                  <div class="min-w-0 flex-1">
-                    <p class="truncate">
-                      {{ m.display_name || m.handle }}
-                      <span v-if="m.user_id === authStore.user?.id" class="text-[10px] text-muted">（我）</span>
-                    </p>
-                    <p class="truncate text-[11px] text-muted">@{{ m.handle }} · {{ roleLabel(m.role) }}</p>
-                  </div>
-                </button>
-                <!-- owner 行内管理：转让所有权 / 移除成员（owner 行不可操作） -->
-                <template v-if="isServerOwner && m.role !== 'owner'">
-                  <button
-                    type="button"
-                    class="ml-1 hidden shrink-0 rounded-md px-1.5 py-1 text-xs text-amber-600 hover:bg-amber-50 group-hover:block dark:text-amber-400 dark:hover:bg-amber-900/30"
-                    title="转让所有权"
-                    @click="transferTarget = m"
-                  >
-                    <Crown class="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    class="hidden shrink-0 rounded-md px-1.5 py-1 text-xs text-red-600 hover:bg-red-50 group-hover:block dark:text-red-400 dark:hover:bg-red-900/30"
-                    title="移出服务器"
-                    @click="removeTarget = m"
-                  >
-                    <X class="h-3.5 w-3.5" />
-                  </button>
-                </template>
-              </div>
-            </SidebarSection>
+            </section>
           </template>
         </div>
-
-        <p
-          v-if="loaded && !empty"
-          class="border-t border-gray-200 px-3 py-2 text-[11px] text-muted dark:border-gray-700"
-        >
-          {{ footerLabel }}
-        </p>
       </div>
 
-      <div v-if="isDesktop" class="hidden min-h-0 min-w-0 flex-1 overflow-hidden p-6 lg:flex lg:flex-col">
-        <MemberProfileBody v-if="selectedHandle" :handle="selectedHandle" embedded @deleted="onAgentDeleted" />
-        <div v-else class="flex h-full flex-col items-center justify-center text-center">
-          <p class="text-sm text-muted">选一个成员看档案</p>
-          <p class="mt-1 text-xs text-muted">单击左侧名单即可</p>
+      <div v-if="isDesktop" class="hidden min-h-0 min-w-0 flex-1 overflow-hidden px-6 py-5 lg:flex lg:flex-col">
+        <div v-if="selectedHandle" class="flex min-h-0 w-full flex-1 flex-col">
+          <MemberProfileBody :handle="selectedHandle" embedded @deleted="onAgentDeleted" />
+        </div>
+        <div v-else class="flex h-full flex-col items-center justify-center">
+          <EmptyState
+            icon="users"
+            title="选择一位成员"
+            description="在左侧点选成员或 Agent，查看档案、频道与运行配置"
+          />
         </div>
       </div>
     </div>
+
+    <PeopleInviteModal
+      :open="inviteOpen"
+      :server-id="serverStore.activeServerId"
+      :server-name="serverStore.activeServer?.name || ''"
+      :is-server-owner="isServerOwner"
+      @close="inviteOpen = false"
+      @member-added="serverStore.activeServerId && void loadMembers(serverStore.activeServerId)"
+    />
 
     <!-- 移除成员确认（对齐全站 ConfirmDialog 惯例） -->
     <ConfirmDialog
@@ -636,6 +586,16 @@ const footerLabel = computed(() => `${members.value.length} 位成员 · ${agent
       danger
       @confirm="confirmTransfer"
       @cancel="transferTarget = null"
+    />
+    <!-- 移出 agent 确认：踢出而非销毁，agent 回到属主自有 server -->
+    <ConfirmDialog
+      v-if="kickTarget"
+      :title="`移出 Agent @${kickTarget.name}？`"
+      message="Agent 会回到属主自有的服务器，不会被删除。"
+      :confirm-label="kickingId ? '移出中…' : '移出'"
+      danger
+      @confirm="confirmKick"
+      @cancel="kickTarget = null"
     />
   </div>
 </template>

@@ -7,6 +7,7 @@ import PageHeader from "../components/layout/PageHeader.vue";
 import TaskDetailModal from "../components/task/TaskDetailModal.vue";
 import Button from "../components/ui/Button.vue";
 import Input from "../components/ui/Input.vue";
+import SegmentedControl from "../components/ui/SegmentedControl.vue";
 import { channelPath, tasksPath } from "../lib/nav";
 import { useAuthStore, useChannelStore, useServerStore } from "../stores";
 import { toast } from "../stores/toastStore";
@@ -292,49 +293,31 @@ function fmtTime(t: string): string {
     >
       <div class="flex flex-wrap items-center gap-2">
         <!-- 视图切换 -->
-        <div class="flex overflow-hidden rounded-md border border-gray-300 dark:border-gray-600">
-          <button
-            type="button"
-            :class="[
-              'px-2.5 py-1.5 text-xs',
-              viewMode === 'board'
-                ? 'bg-blue-600 text-white'
-                : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600',
-            ]"
-            @click="setViewMode('board')"
-          >
-            看板
-          </button>
-          <button
-            type="button"
-            :class="[
-              'px-2.5 py-1.5 text-xs',
-              viewMode === 'list'
-                ? 'bg-blue-600 text-white'
-                : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600',
-            ]"
-            @click="setViewMode('list')"
-          >
-            列表
-          </button>
-        </div>
+        <SegmentedControl
+          :model-value="viewMode"
+          :options="[
+            { value: 'board', label: '看板' },
+            { value: 'list', label: '列表' },
+          ]"
+          @update:model-value="setViewMode($event as 'board' | 'list')"
+        />
         <select
           :value="channel"
           @change="onChannelSelect"
-          class="rounded-md border border-gray-300 bg-gray-100 px-2 py-1.5 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white"
+          class="h-7 rounded-md border border-line bg-white px-2 text-xs text-ink dark:bg-gray-700"
         >
           <option v-for="c in channels" :key="c.id" :value="c.name">#{{ c.name }}</option>
         </select>
         <select
           v-model="creatorFilter"
-          class="max-w-36 rounded-md border border-gray-300 bg-gray-100 px-2 py-1.5 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white"
+          class="h-7 max-w-36 rounded-md border border-line bg-white px-2 text-xs text-ink dark:bg-gray-700"
         >
           <option value="">创建者：全部</option>
           <option v-for="o in creatorOptions" :key="o.id" :value="o.id">{{ o.name }}</option>
         </select>
         <select
           v-model="assigneeFilter"
-          class="max-w-36 rounded-md border border-gray-300 bg-gray-100 px-2 py-1.5 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white"
+          class="h-7 max-w-36 rounded-md border border-line bg-white px-2 text-xs text-ink dark:bg-gray-700"
         >
           <option value="">负责人：全部</option>
           <option value="none">未分配</option>

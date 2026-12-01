@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { cleanChannelName } from "../src/lib/channel.js";
 import { newCsrfToken, parseCookies } from "../src/lib/cookies.js";
 import { dmChannelName, isDmTarget } from "../src/lib/dm.js";
+import { buildContentMatch } from "../src/lib/message-search.js";
 import {
   initialFireAt,
   isValidIANATimezone,
@@ -161,4 +162,44 @@ describe("isAllowedMimeType", () => {
     expect(isAllowedMimeType("audio/ogg")).toBe(true);
   });
   it("拒绝未入册的视频容器", () => expect(isAllowedMimeType("video/x-matroska")).toBe(false));
+});
+
+describe("buildContentMatch", () => {
+  it("单词：ILIKE 子句 + %term% 参数", () => {
+    expect(buildContentMatch("hello", 1)).toEqual({
+      clause: "(m.content ILIKE $1)",
+      params: ["%hello%"],
+    });
+  });
+  it("多词按空白切分、AND 连接、参数序号连续", () => {
+    const r = buildContentMatch("  foo   bar 这个我 ", 3);
+    expect(r).toEqual({
+      clause: "(m.content ILIKE $3 AND m.content ILIKE $4 AND m.content ILIKE $5)",
+      params: ["%foo%", "%bar%", "%这个我%"],
+    });
+  });
+  it("去重相同词", () => {
+    const r = buildContentMatch("foo foo FOO", 1);
+    // Set 去重是大小写敏感的——FOO 与 foo 视为两词，均入 AND
+    expect(r!.params).toEqual(["%foo%", "%FOO%"]);
+    expect(r!.clause).toBe("(m.content ILIKE $1 AND m.content ILIKE $2)");
+  });
+  it("封顶 8 词", () => {
+    const r = buildContentMatch("t1 t2 t3 t4 t5 t6 t7 t8 t9 t10", 1)!;
+    expect(r.params.length).toBe(8);
+    expect(r.params[7]).toBe("%t8%");
+    expect(r.clause).not.toContain("$9");
+  });
+  it("LIKE 通配符与反斜杠转义", () => {
+    const r = buildContentMatch("50% a_b c\\d", 1)!;
+    expect(r.params).toEqual(["%50\\%%", "%a\\_b%", "%c\\\\d%"]);
+  });
+  it("空白/空串/undefined 返回 null", () => {
+    expect(buildContentMatch("   ", 1)).toBeNull();
+    expect(buildContentMatch("", 1)).toBeNull();
+    expect(buildContentMatch(undefined, 1)).toBeNull();
+  });
+  it("自定义列名", () => {
+    expect(buildContentMatch("x", 2, "m.body")!.clause).toBe("(m.body ILIKE $2)");
+  });
 });

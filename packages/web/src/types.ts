@@ -37,7 +37,8 @@
 // AppLayout 的分发改回只依赖 shared 的 WsServerMessage。
 // ============================================================================
 
-import type { WsServerMessage } from "@collabagent/shared";
+import type { AgentPresence, Message, PendingInterruptSummary, WsServerMessage } from "@collabagent/shared";
+import type { ObsFrame } from "./stores/terminalStore";
 
 // ---- notification.new ------------------------------------------------------
 // 结构对齐 stores/notificationStore 的 NotificationItem（metadata: any 可兼容）
@@ -109,6 +110,89 @@ export interface MessageDeleteEvent {
   };
 }
 
+// ---- terminal:obs-frame / obs-history / history ----------------------------
+export interface TerminalObsFrameEvent {
+  type: "terminal:obs-frame";
+  agentName?: string;
+  frame?: ObsFrame;
+}
+
+export interface TerminalObsHistoryEvent {
+  type: "terminal:obs-history";
+  agentName?: string;
+  frames?: ObsFrame[];
+}
+
+export interface TerminalHistoryEvent {
+  type: "terminal:history";
+  agentName?: string;
+  text?: string;
+}
+
+// ---- agent:progress / presence / interrupts / dead-letter ------------------
+export interface AgentProgressEvent {
+  type: "agent:progress";
+  phase?: "start" | "update" | "end" | string;
+  channelName?: string;
+  agentName?: string;
+  headline?: string;
+}
+
+export interface AgentPresenceEvent {
+  type: "agent:presence";
+  agentName?: string;
+  agentId?: string;
+  duty?: "on" | "off";
+  computerOnline?: boolean;
+  presence?: AgentPresence;
+}
+
+export interface AgentInterruptsEvent {
+  type: "agent:interrupts";
+  machineUuid?: string | null;
+  interrupts?: PendingInterruptSummary[];
+}
+
+export interface AgentDeliveryDeadLetterEvent {
+  type: "agent:delivery-dead-letter";
+  agentName?: string;
+  reason?: string;
+  error?: string;
+}
+
+// ---- profile:update --------------------------------------------------------
+export interface ProfileUpdateEvent {
+  type: "profile:update";
+  memberId?: string | number;
+  memberType?: "agent" | "human" | string;
+  handle?: string;
+  displayName?: string;
+  avatarUrl?: string | null;
+}
+
+// ---- agent:deliver message payload -----------------------------------------
+export interface DeliveredWsMessage {
+  id: string;
+  seq: number;
+  channelId: string;
+  serverId?: string;
+  clientNonce?: string;
+  senderId: string;
+  senderName?: string;
+  senderHandle?: string;
+  senderType?: "human" | "agent" | "system";
+  content: string;
+  time?: string;
+  attachments?: Message["attachments"];
+  threadId?: string | null;
+  thread_id?: string | null;
+}
+
+export interface AgentDeliverEvent {
+  type: "agent:deliver";
+  message?: DeliveredWsMessage;
+}
+
 // ---- agent:status（type 已在 shared，但 payload 字段 shared 未建模，补型） ----
 export interface AgentStatusEvent {
   type: "agent:status";
@@ -118,15 +202,24 @@ export interface AgentStatusEvent {
   detail?: string;
 }
 
-/** shared 联合之外、由本文件补齐的 7 个本地运行时事件 */
+/** shared 联合之外、由本文件补齐的本地运行时事件 */
 export type LocalWsEvent =
   | NotificationNewEvent
   | NotificationReadEvent
   | TerminalFrameEvent
+  | TerminalObsFrameEvent
+  | TerminalObsHistoryEvent
+  | TerminalHistoryEvent
+  | AgentProgressEvent
+  | AgentPresenceEvent
+  | AgentInterruptsEvent
   | AgentActivityEvent
   | AgentDeliveryQueuedEvent
+  | AgentDeliveryDeadLetterEvent
+  | ProfileUpdateEvent
   | MessageUpdateEvent
-  | MessageDeleteEvent;
+  | MessageDeleteEvent
+  | AgentDeliverEvent;
 
 /** AppLayout WS 分发用的事件联合：shared 的 WsServerMessage + 本地扩展 + agent:status 补型 */
 export type WsServerEvent = WsServerMessage | LocalWsEvent | AgentStatusEvent;
