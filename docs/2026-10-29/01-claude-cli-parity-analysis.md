@@ -15,8 +15,8 @@
 > **2026-11-04：G5/G7 快修 + P0-3 已落地，见 §4 P0-3 与 §7**（`--mcp-config`/`--add-dir`/
 > `--effort` 旗标注入、遗留工作区清理、per-agent projectDir/addDirs + server/web 闭环）。
 >
-> **2026-12-01：P2-11 Spike 已拍板 + 剩余探针 #2~#8 全部实机闭环 + P0-2 / P0-4 / P1-5 / P1-8 已落地**，详见 `docs/2026-12-01/01-p2-11-sdk-spike-and-p0-2-design.md` 与本文 §4 P0-2 / P0-4 / P1-5 / P1-8 / §7
-> （P0-2：`PersistentClaude` control 协议 + `host` 实时审批/`AskUserQuestion`/三档 `cancelTurn`；P0-4：provider/开发对等 env 组 + `runtime-secrets.json` 凭据桶 + `claude auth status` 预检；P1-5：多模态图片 base64 块直传 + 非图片附件落盘 `<workspace>/inbox/`；P1-8：init 全字段快照落盘 + `permission_denials`/`tool_progress`/`compact_boundary`/`api_retry`/`rate_limit_event`/`hook_response` 建模 + `--forward-subagent-text`/`--include-hook-events` 开关 + headless `terminal-log` 落盘）。
+> **2026-12-01：P2-11 Spike 已拍板 + 剩余探针 #2~#8 全部实机闭环 + P0-2 / P0-4 / P1-5 / P1-6 / P1-7 / P1-8 已落地**，详见 `docs/2026-12-01/01-p2-11-sdk-spike-and-p0-2-design.md` 与本文 §4 / §7
+> （P0-2：`PersistentClaude` control 协议 + `host` 实时审批/`AskUserQuestion`/三档 `cancelTurn`；P0-4：provider/开发对等 env 组 + `runtime-secrets.json` 凭据桶 + `claude auth status` 预检；P1-5：多模态图片 base64 块直传 + 非图片附件落盘 `<workspace>/inbox/`；P1-6：`--fallback-model` + `[1m]`/Bedrock 模型名放宽；P1-7：工具感知 30min 看门狗 + `SLOCK_STARTUP_TIMEOUT_MS` + 后台任务防空闲回收；P1-8：init 全字段快照落盘 + `permission_denials`/`tool_progress`/`compact_boundary`/`api_retry`/`rate_limit_event`/`hook_response` 建模 + `--forward-subagent-text`/`--include-hook-events` 开关 + headless `terminal-log` 落盘）。
 
 ## 0. 结论摘要（TL;DR）
 
@@ -42,9 +42,9 @@ API key / Bedrock / Vertex / relay；④ cwd 是 `.slock/workspaces/<agent>` 隔
 | 多模态输入 | ✅ | P1-5：persistent stream-json 图片附件转 base64 `image` content block 直传；非图片/超限/one-shot 落盘 `<workspace>/inbox/` 并附本地路径（`claude-attachments.ts`） |
 | 工作目录 / 项目上下文 | ✅（opt-in） | P0-3：per-agent projectDir + addDirs（owner 配置），cwd=项目、读项目 CLAUDE.md；默认仍专属工作区；冻结 PTY 不支持 |
 | 鉴权 / provider | ✅（opt-in） | P0-4：本机 `runtime-secrets.json`（`claude` / `claude:<agent>` 桶）显式注入 API key/Bedrock/Vertex/relay；`host`/`full` 或 `SLOCK_ENV_ALLOW_*` 放行非敏感 provider 与开发对等 env；启动预检接入 `claude auth status` |
-| effort / 模型 | ⚠️ | effort 每 spawn 经 `--effort` 生效（5 值，默认 medium）；模型 fallback/`[1m]` 别名未做 |
-| 长任务 | ⚠️ | 300s 沉默看门狗；官方版有 `tool_progress` 心跳续命，relay 不发（report:713） |
-| 后台任务 | ❌ | `run_in_background` 可发但无跟踪；空闲回收连后台任务一起杀 |
+| effort / 模型 | ✅ | P0-3+P1-6：`--effort` 五值 + `--model` 支持 `[1m]`/Bedrock 别名 + `SLOCK_AGENT_FALLBACK_MODEL`（`--fallback-model`） |
+| 长任务 | ✅ | P1-7：工具感知看门狗——`tool_use` 未闭合期间自动切 `SLOCK_PERSISTENT_TOOL_MS`（默认 30min），闭合回 300s；`SLOCK_STARTUP_TIMEOUT_MS` 入 config |
+| 后台任务 | ✅ | P1-7：跟踪 `run_in_background`/`task_started`/`task_notification`/`TaskStop`，活跃后台任务跳过空闲回收（含 2h 防孤儿 TTL），完成事件进观察流 |
 | slash 命令 / compact | ❌ | daemon 从不发 `/` 输入；`compact_boundary` 不呈现 |
 | 观察性 | ✅ | P1-8：init 全字段快照落盘 + 观察帧展示；`permission_denials`/`tool_progress`/`compact_boundary`/`api_retry`/`rate_limit_event`/`hook_response` 建模；headless 回合落盘 `terminal-log`（`claude-init-snapshot.ts`） |
 | 子代理（Task） | ✅（opt-in） | Task 已放行；P1-8 补 `SLOCK_FORWARD_SUBAGENT_TEXT=1`（`--forward-subagent-text`）与 `SLOCK_INCLUDE_HOOK_EVENTS=1`（`--include-hook-events`）观察开关 |
@@ -147,20 +147,20 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
 - **原根因**（历史保留）：此前 stdin 帧只写纯字符串 `content`，附件仅折成 `[附件 i]` 文本摘要，`claude-runtime.ts` 忽略 `request.message.attachments`。
 - **残留说明**：冻结 PTY 路径不接入；PDF 未做原生 Anthropic `document` block（当前走 `workspace/inbox/` + Claude `Read` 工具读取）。
 
-### G7 · effort / 模型通道残缺且有一处潜在 bug——effort 半 ✅（2026-11-04）
+### G7 · effort / 模型通道残缺且有一处潜在 bug —— ✅ 已解（effort 2026-11-04 / 模型 2026-12-01）
 
-- **effort（已解）**：write-once bug 已修——headless **每 spawn 传 `--effort`**（`persistent-claude.ts:198` / `claude-print.ts:59`，persistent 与 one-shot 同路），不再写 `settings.local.json`；`SLOCK_AGENT_EFFORT` 支持 `low|medium|high|xhigh|max` 全五值（`config.ts:25-26,174-179`），默认仍 `medium`（与用户确认保持）；旧 `effortLevel` 键由遗留清理摘除（agent-mcp-config.ts:168-172）。
-- **模型（未做）**：`--model` 已接线；校验正则 `^[a-z0-9._-]+$/i` 仍拒 `sonnet[1m]` 类括号别名（2.1.274 接受与否**待实机验证**）；无 `--fallback-model`——见 §4 P1-6。
+- **effort（已解）**：write-once bug 已修——headless **每 spawn 传 `--effort`**（persistent 与 one-shot 同路），`SLOCK_AGENT_EFFORT` 支持 `low|medium|high|xhigh|max` 全五值，旧 `effortLevel` 键由遗留清理摘除。
+- **模型（已解，P1-6）**：`config.ts` 新增 `isValidClaudeModel`（正则 `/^[a-z0-9][a-z0-9._:/[\]-]{0,127}$/i`），支持 `sonnet[1m]` 等括号别名及 Bedrock/Vertex 模型 ID，仍严禁空白/shell 元字符与 `-` 开头；新增 `SLOCK_AGENT_FALLBACK_MODEL` 经 `--fallback-model` 接入 persistent 与 one-shot（与主模型相同时自动跳过）。
 
-### G8 · 长任务边界：沉默看门狗 + one-shot 120s + 启动 15s
+### G8 · 长任务边界：沉默看门狗 + one-shot 120s + 启动 15s —— ✅ P1-7 已解（2026-12-01）
 
-- **根因**：300s 无任何合法 JSON 行 → kill（`config.ts:45`；`persistent-claude.ts:429-455`）。官方 2.1.274 长 Bash 约 30s 一次 `tool_progress` 心跳续命（report A7.6）；**relay 后端不发心跳**（report:713 实测 95s STUCK）→ 单条静默 >300s 的命令在 relay 下必死。one-shot 是绝对 120s kill（`claude-print.ts:73-77`）；spawn 启动保护硬编码 15s（`agent-runtime-dispatch-headless.ts:262-267`，report §8.9i 建议入 config 未落地）。
-- **影响**：`ping -t`、长跑编译、`sleep` 轮询脚本在无心跳后端会被误杀；agent 被杀过一次会在 MEMORY.md 学到「别做大任务」（report §8.13 #8）。
+- **已解**：① `PersistentClaude` 跟踪回合内未闭合 `tool_use` id 集合，开洞期间看门狗自动切换为 `SLOCK_PERSISTENT_TOOL_MS`（默认 30min，覆盖 relay 无心跳长命令），`tool_result` 闭合后即时恢复 `SLOCK_PERSISTENT_TURN_MS`（默认 300s）；② 启动保护 15s 接入 `SLOCK_STARTUP_TIMEOUT_MS`（收口 report §8.9i）。
+- **残留说明**：one-shot 仍为 120s 绝对上限（仅排障模式，非默认）。
 
-### G9 · 后台任务无生命周期跟踪
+### G9 · 后台任务无生命周期跟踪 —— ✅ P1-7 已解（2026-12-01）
 
-- **根因**：Bash 不限参数 ⇒ `run_in_background` 可用；但任务活在 claude 进程内，daemon 不跟踪。空闲回收只看回合活动（`idle-reclaimer.ts:93-131`）→ **30min 无消息连后台任务一起 kill**。`result` 之后到达的事件（后台任务完成通知等）没有 activeTurn：已知类型仍会进 normalizer/观察流（`persistent-claude.ts:476-523` 不判 busy 也派发 `onStreamEvent`），但仅被记录，不会唤醒回合或通知频道。
-- **影响**：CLI 里后台任务的输出回流/再提醒在 daemon 里不存在；后台任务随时可能被回收静默杀掉。（实名更正：2.1.274 后台管理工具是 `TaskOutput`/`TaskStop`，非 `BashOutput`/`KillShell`，P0-1 已放行——G1(c)。）
+- **已解**：`PersistentClaude` 跟踪 `run_in_background: true` 的 `tool_use`、`system/task_started`、`system/task_notification`（含 `task_completed`/`task_stopped`）及 `TaskStop`，暴露 `hasActiveBackgroundTasks()`（含默认 2h 安全 TTL 防孤儿）；`idle-reclaimer.ts:reclaimIdleAgent` 在回收前检查并跳过有存活后台任务的会话（保留跟踪等待任务完成后再回收）；`claude-runtime.ts` 将后台启停事件规范化为 `progress` 观察帧（`result` 之后到达同样可见）。
+- **实机确认（2.1.333）**：实测 `Bash(run_in_background:true)` 真实触发 `system:task_started` → `system:task_notification` + `system:background_tasks_changed`。
 
 ### G10 · slash 命令 / compact 无入口
 
@@ -275,16 +275,16 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
   - `PersistentClaude.send` / `sendTurn` 扩展接受 `ClaudeUserContent = string | ClaudeContentBlock[]`；有 `imageBlocks` 时写出 `[...imageBlocks, { type: "text", text: prompt }]`，无图片时保持纯字符串向后兼容；
   - bridge runtime 不走此路径（继续经 SARP `turn.start.message.attachments` 自行消费）。
 
-### P1-6 · effort / 模型参数完整化——effort 半 ✅（2026-11-04）
+### P1-6 · effort / 模型参数完整化 — ✅ 全部落地（effort 2026-11-04 / 模型 2026-12-01）
 
-- **effort（已做，并入 P0-3/G7）**：`--effort` 每 spawn 传入（全 5 值，默认 `medium`，`SLOCK_AGENT_EFFORT` 覆盖）；`parseAgentEffort` 已扩 `xhigh|max`（`config.ts:174-179`）；`settings.local.json` 写一次通道已废（遗留清理摘旧 `effortLevel` 键）。
-- **模型（仍未做）**：`--fallback-model` 接线；模型校验放宽到接受 `[1m]` 类括号别名但仍禁空白/shell 元字符。
-- **验证**：`config.test.ts`（5 值断言）/`persistent-claude.test.ts`（argv 断言）已过；实机 `sonnet[1m]` 未验。
+- **effort（2026-11-04，并入 P0-3/G7）**：`--effort` 每 spawn 传入（全 5 值，默认 `medium`，`SLOCK_AGENT_EFFORT` 覆盖）；`settings.local.json` 写一次通道已废。
+- **模型（2026-12-01）**：`config.ts` 新增 `isValidClaudeModel`（接受 `sonnet[1m]` 类括号别名与 Bedrock/Vertex `:`/`/`，禁 `-` 开头与 shell 元字符）和 `SLOCK_AGENT_FALLBACK_MODEL`；`persistent-claude.ts` 与 `claude-print.ts` 均接入 `--fallback-model`（与主模型相同时不重复传）。
 
-### P1-7 · 长任务 / 后台任务生命周期
+### P1-7 · 长任务 / 后台任务生命周期 — ✅ 已落地（2026-12-01）
 
-- **改法**：看门狗工具感知——`tool.start` 未配 `tool.end` 期间用 `SLOCK_PERSISTENT_TOOL_MS`（如 30min）替代 300s 沉默阈值；`SLOCK_STARTUP_TIMEOUT_MS` 入 config（修 §8.9i）；空闲回收前检查存活后台 shell（跟踪 `run_in_background` 的 tool_use / `TaskOutput`（2.1.274 实名），**其事件形态待实机验证**）有则不回收；`result` 后的已知类型事件（已有通道，见 G9 分析）映射成观察帧 + 可选频道通知。
-- **验证**：`persistent-claude.test.ts` 加「tool 开洞中不判沉默」用例；`idle-reclaimer.test.ts` 加后台存活守卫。
+- **工具感知看门狗**（`config.ts`、`drivers/persistent-claude.ts`）：新增 `SLOCK_PERSISTENT_TOOL_MS`（默认 30min）；`PersistentClaude` 跟踪 `openToolUseIds`（`tool_use` 登记、`tool_result`/`result` 清除），存在未闭合工具时切换至长工具阈值，闭合后即时恢复 300s 常规看门狗。
+- **启动超时入配置**（`config.ts`、`agent-runtime-dispatch-headless.ts`）：新增 `SLOCK_STARTUP_TIMEOUT_MS`（默认 15s）替换硬编码 15000ms。
+- **后台任务跟踪与防回收**（`drivers/persistent-claude.ts`、`agent-runtime-driver.ts`、`idle-reclaimer.ts`、`drivers/claude-runtime.ts`、`claude-stream.ts`）：跟踪 `run_in_background:true` / `system/task_started` / `system/task_notification` / `TaskStop`，暴露 `hasActiveBackgroundTasks()`（含 2h 防孤儿 TTL）；`reclaimIdleAgent` 在有活跃后台任务时返回 `false` 跳过回收；`task_started`/`task_notification` 规范化为 `progress` 观察帧。
 
 ### P1-8 · 观察性补齐（parity 自检面） — ✅ 已落地（2026-12-01）
 
@@ -342,7 +342,8 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
 5. ~~**P0-4**（provider env + 本机 secret store + 登录态预检）~~ ✅ 已落地（2026-12-01，见 §4 P0-4 与 §7）。
 6. ~~**P1-5**（多模态图片输入 + 非图片附件落盘 `workspace/inbox/`）~~ ✅ 已落地（2026-12-01，见 §4 P1-5 与 §7）。
 7. ~~**P1-8**（观察性补齐：init 快照 / `permission_denials` / 进度与限流事件 / headless `terminal-log`）~~ ✅ 已落地（2026-12-01，见 §4 P1-8 与 §7）。
-8. **P1-6（模型半：`--fallback-model` + `[1m]` 别名）** → P1-7 → P1-9 → P2-10 —— **当前建议下一步：P1-6（模型半）+ P1-7**。
+8. ~~**P1-6（模型半）+ P1-7（长任务/后台任务生命周期）**~~ ✅ 已落地（2026-12-01，见 §4 P1-6 / P1-7 与 §7）。
+9. **P1-9（slash 命令 `/compact` `/clear`）** → **P2-10（协议硬化）** —— **当前建议下一步：P1-9 + P2-10（最后两项收官！）**。
 
 ### 动手前必须实机验证的探针清单（全部 10/10 已闭环）
 
@@ -475,6 +476,22 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
     2. **观察帧呈现**：`ObservationBus` 收到 `session ... (model=..., perm=default, tools=27, auth=ANTHROPIC_API_KEY)` 与 `工具权限被拒：Write(...)` 告警帧；
     3. **headless `terminal-log` 落盘**：`readTerminalLogTail("p18-live")` 读回 798 字符落盘日志，完整包含 init 摘要、Write 拒绝告警与正文回复。
 - **已知边界**：Web 档案页暂未新增专用卡片展示 `claude-init-snapshots/<agent>.json` 详情（daemon 本地快照与观察流/`terminal:history` 均已就绪）。
+
+### P1-6（模型半）与 P1-7 验证记录（2026-12-01）
+
+- **typecheck & lint & 产物打包**：
+  - `pnpm -r typecheck`（`shared` / `daemon` / `server` / `web`）**0 errors**；
+  - 触改的 12 个文件 `biome check` **0 errors**（仅 `idle-reclaimer.ts` 既有 2 条 `noConfusingVoidType` warning）；
+  - `pnpm --filter @collabagent/daemon build:dist` 通过，`dist-bundle/daemon.cjs` **876.8 KB**（零新增外部依赖）。
+- **daemon 单测**：
+  - 定向 5 套（`config` / `persistent-claude` / `idle-reclaimer` / `claude-runtime` / `agent-runtime-dispatch-headless`）**125/125 通过**；
+  - 全量 83 文件套件 **80 通过 / 0 失败 / 3 跳过（1072/1072 活跃用例通过，13 跳过）**。
+- **真实 `claude.exe 2.1.333` 端到端实测**：
+  - 以 `model: "sonnet[1m]"`、`fallbackModel: "haiku"`、`turnTimeoutMs: 1800`、`toolTimeoutMs: 15000` 启动真实 `claude.exe 2.1.333` + 本地 Mock `/v1/messages` SSE：
+    1. **模型别名与降级参数**：`--model sonnet[1m]` 与 `--fallback-model haiku` 零报错拉起完成会话；
+    2. **工具感知看门狗**：第 1 回合执行 3.5s 无心跳静默 Bash（严格大于 1.8s 常规沉默超时），进程未被误杀，8832ms 正常返回 `TOOL_WATCHDOG_SURVIVED`；
+    3. **后台任务跟踪与防回收**：第 2 回合执行 `Bash(run_in_background: true)`，实机观测到真实事件序列 `system:task_started` → `system:task_notification` + `system:background_tasks_changed`；任务存活期间 `hasActiveBackgroundTasks() === true`，调用 `reclaimIdleAgent` 返回 `false` 且进程保持存活。
+- **已知边界**：Web 侧模型下拉框暂未新增 `sonnet[1m]` 快捷选项与 `fallbackModel` 编辑项（当前可通过 API / `SLOCK_AGENT_FALLBACK_MODEL` 生效）；后台任务完成后进入观察帧，暂不主动触发新一轮频道唤醒。
 
 ## 附录 · 证据索引
 

@@ -6,6 +6,7 @@ import { applyAgentEnv, resolveClaudeEnvOptions } from "./agent-env-whitelist.js
 import { asClaudeStreamEvent, type ClaudeStreamEvent, isPlainObject } from "./claude-stream.js";
 import { getClaudePermissionArgs } from "./command-presets.js";
 import { resolveClaudeBinary } from "./command-resolver.js";
+import { isValidClaudeModel, loadDaemonEnv } from "./config.js";
 import { slockDir } from "./private-dir.js";
 
 export interface ClaudePrintResult {
@@ -63,12 +64,19 @@ export function claudePrint(
     for (const d of addDirs ?? []) args.push(`--add-dir=${d}`);
     if (effort) args.push("--effort", effort);
     if (sessionId) args.push("--resume", sessionId);
-    // A1.1：与 persistent 路径同一校验，防注入/坏值。
-    if (model && /^[a-z0-9._-]+$/i.test(model)) {
+    // A1.1 / P1-6：支持 `sonnet[1m]` 等别名 + `--fallback-model`，仍防注入/坏值。
+    let appliedModel: string | undefined;
+    if (model && isValidClaudeModel(model)) {
       args.push("--model", model);
+      appliedModel = model;
       console.log(`[ClaudePrint] spawning with --model ${model}`);
     } else if (model) {
       console.warn(`[ClaudePrint] ignoring invalid --model value: ${model}`);
+    }
+    const fallbackModel = loadDaemonEnv().agentFallbackModel;
+    if (fallbackModel && fallbackModel !== appliedModel) {
+      args.push("--fallback-model", fallbackModel);
+      console.log(`[ClaudePrint] spawning with --fallback-model ${fallbackModel}`);
     }
 
     const promptFile = systemPromptFile || join(slockDir(), "system-prompt.md");

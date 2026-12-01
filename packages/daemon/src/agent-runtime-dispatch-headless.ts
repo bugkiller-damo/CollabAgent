@@ -278,10 +278,11 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
   const needsSpawn = !usePersistent || !persistentSessions.has(agentName);
   if (needsSpawn) {
     transitionState(agentName, "starting");
+    const startupMs = envCfg.startupTimeoutMs;
     const timer = setTimeout(() => {
       releaseToIdle(agentName);
-      console.warn(`[Daemon] @${agentName} startup timed out (15s)`);
-    }, 15000);
+      console.warn(`[Daemon] @${agentName} startup timed out (${Math.round(startupMs / 1000)}s)`);
+    }, startupMs);
     stateMachine.setStartupTimer(agentName, timer);
   }
 

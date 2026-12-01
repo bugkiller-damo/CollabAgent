@@ -116,6 +116,8 @@ export interface AgentRuntimeSession {
     threadId?: string;
     kind?: DispatchKind;
   } | null;
+  /** P1-7：是否仍有存活中的后台任务（run_in_background / task_started）——空闲回收前检查，有则跳过回收 */
+  hasActiveBackgroundTasks?(): boolean;
   stop(): void | Promise<void>;
 }
 

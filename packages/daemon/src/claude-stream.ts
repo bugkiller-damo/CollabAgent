@@ -40,6 +40,12 @@ export type ClaudeStreamSystemEvent = {
   outcome?: string;
   stderr?: string;
   stdout?: string;
+  // P1-7：后台任务生命周期事件（task_started / task_notification）
+  task_id?: string;
+  tool_use_id?: string;
+  status?: string;
+  summary?: string;
+  description?: string;
 };
 
 export type ClaudeStreamAssistantEvent = {

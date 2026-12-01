@@ -705,5 +705,24 @@ describe("createClaudeRuntimeDriver", () => {
       message: "本回合有 3 次工具调用被权限拦截：Write, Bash",
     });
     expect(resEvs[1]).toMatchObject({ type: "turn.end", status: "success" });
+
+    // 5. P1-7：后台任务启停系统事件归一化为 progress
+    expect(
+      n.normalize("obs-agent", {
+        type: "system",
+        subtype: "task_started",
+        task_id: "bg-1",
+        description: "build project",
+      }),
+    ).toEqual([{ type: "progress", message: "🚀 后台任务已启动：build project" }]);
+    expect(
+      n.normalize("obs-agent", {
+        type: "system",
+        subtype: "task_notification",
+        task_id: "bg-1",
+        status: "completed",
+        summary: "build succeeded",
+      }),
+    ).toEqual([{ type: "progress", message: "🔔 后台任务结束（completed）：build succeeded" }]);
   });
 });

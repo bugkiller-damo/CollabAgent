@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   DAEMON_ENV_DEFAULTS,
   DEFAULT_AGENT_ALLOWED_TOOLS,
+  isValidClaudeModel,
   loadDaemonEnv,
   parseCostBudgetUsd,
   parseNonNegativeInt,
@@ -205,5 +206,24 @@ describe("P0-3：effort 五值解析", () => {
     expect(loadDaemonEnv({ SLOCK_ENV_ALLOW_PROVIDER: "yes" }).envAllowProvider).toBeNull();
     expect(loadDaemonEnv({ SLOCK_ENV_ALLOW_DEV_PARITY: "1" }).envAllowDevParity).toBe(true);
     expect(loadDaemonEnv({ SLOCK_ENV_ALLOW_DEV_PARITY: "0" }).envAllowDevParity).toBe(false);
+  });
+
+  it("P1-6 / P1-7：模型别名校验（[1m]/Bedrock）、fallbackModel、persistentToolMs 与 startupTimeoutMs", () => {
+    expect(isValidClaudeModel("sonnet[1m]")).toBe(true);
+    expect(isValidClaudeModel("claude-sonnet-4-6[1m]")).toBe(true);
+    expect(isValidClaudeModel("us.anthropic.claude-sonnet-4-6-v1:0")).toBe(true);
+    expect(isValidClaudeModel("--evil")).toBe(false);
+    expect(isValidClaudeModel("sonnet; rm -rf /")).toBe(false);
+    expect(isValidClaudeModel("sonnet 1m")).toBe(false);
+
+    expect(loadDaemonEnv({}).agentFallbackModel).toBeNull();
+    expect(loadDaemonEnv({ SLOCK_AGENT_FALLBACK_MODEL: "haiku" }).agentFallbackModel).toBe("haiku");
+    expect(loadDaemonEnv({ SLOCK_AGENT_FALLBACK_MODEL: "sonnet[1m]" }).agentFallbackModel).toBe("sonnet[1m]");
+    expect(loadDaemonEnv({ SLOCK_AGENT_FALLBACK_MODEL: "--bad" }).agentFallbackModel).toBeNull();
+
+    expect(loadDaemonEnv({}).persistentToolMs).toBe(1_800_000);
+    expect(loadDaemonEnv({ SLOCK_PERSISTENT_TOOL_MS: "90000" }).persistentToolMs).toBe(90_000);
+    expect(loadDaemonEnv({}).startupTimeoutMs).toBe(15_000);
+    expect(loadDaemonEnv({ SLOCK_STARTUP_TIMEOUT_MS: "30000" }).startupTimeoutMs).toBe(30_000);
   });
 });

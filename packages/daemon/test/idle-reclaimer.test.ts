@@ -206,4 +206,39 @@ describe("reclaimIdleAgent (P0.2)", () => {
     expect(persistentSessions.has("alice")).toBe(false);
     expect(stateMachine.transitionState).not.toHaveBeenCalled();
   });
+
+  it("P1-7：存在存活后台任务时跳过空闲回收（返回 false，不杀进程）；任务结束后正常回收", () => {
+    let hasBg = true;
+    const stop = vi.fn();
+    const session = { stop, hasActiveBackgroundTasks: () => hasBg } as unknown as AgentRuntimeSession;
+    const persistentSessions = new Map([["alice", session]]);
+    const stateMachine = { getState: () => "idle" as const, transitionState: vi.fn() };
+    const onSessionEnded = vi.fn();
+
+    const skipped = reclaimIdleAgent({
+      name: "alice",
+      runIdByAgent: new Map(),
+      agentManager: { stopRun: vi.fn() },
+      persistentSessions,
+      stateMachine,
+      onSessionEnded,
+    });
+    expect(skipped).toBe(false);
+    expect(stop).not.toHaveBeenCalled();
+    expect(persistentSessions.has("alice")).toBe(true);
+    expect(onSessionEnded).not.toHaveBeenCalled();
+
+    hasBg = false;
+    reclaimIdleAgent({
+      name: "alice",
+      runIdByAgent: new Map(),
+      agentManager: { stopRun: vi.fn() },
+      persistentSessions,
+      stateMachine,
+      onSessionEnded,
+    });
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(persistentSessions.has("alice")).toBe(false);
+    expect(onSessionEnded).toHaveBeenCalledWith("alice");
+  });
 });

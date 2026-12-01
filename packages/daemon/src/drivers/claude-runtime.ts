@@ -283,6 +283,25 @@ export const createClaudeEventNormalizer = (): ClaudeEventNormalizer => {
             }
             return [{ type: "progress", message: `🪝 Hook ${hookLabel} (${outcome})${detail}` }];
           }
+          if (ev.subtype === "task_started") {
+            const desc =
+              typeof ev.description === "string" && ev.description
+                ? ev.description
+                : typeof ev.task_id === "string" && ev.task_id
+                  ? ev.task_id
+                  : "background";
+            return [{ type: "progress", message: `🚀 后台任务已启动：${desc}` }];
+          }
+          if (ev.subtype === "task_notification" || ev.subtype === "task_completed" || ev.subtype === "task_stopped") {
+            const status = typeof ev.status === "string" && ev.status ? ev.status : ev.subtype;
+            const summary =
+              typeof ev.summary === "string" && ev.summary
+                ? ev.summary
+                : typeof ev.task_id === "string" && ev.task_id
+                  ? ev.task_id
+                  : "background";
+            return [{ type: "progress", message: `🔔 后台任务结束（${status}）：${summary}` }];
+          }
           return [
             {
               type: "session",

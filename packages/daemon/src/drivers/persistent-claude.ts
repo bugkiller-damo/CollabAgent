@@ -9,7 +9,7 @@ import { asClaudeStreamEvent, type ClaudeStreamEvent, isPlainObject } from "../c
 import { recordObservedMcpServers } from "../claude-user-mcp.js";
 import { getClaudePermissionArgs } from "../command-presets.js";
 import { resolveClaudeBinary } from "../command-resolver.js";
-import { loadDaemonEnv } from "../config.js";
+import { isValidClaudeModel, loadDaemonEnv } from "../config.js";
 import { DispatchError, errMessage } from "../errors.js";
 
 /** P0-2：cancelTurn 等待 CLI 回合终态的默认宽限上限（与 bridge WP11 对齐） */
@@ -62,8 +62,10 @@ export interface PersistentClaudeOpts {
   systemPromptFile?: string;
   env: Record<string, string>;
   label?: string; // 日志用
-  /** A1.1：runtime_profile.model（web 端 sonnet/opus/haiku 选择）→ --model */
+  /** A1.1 / P1-6：runtime_profile.model（支持 sonnet[1m] 等别名）→ --model */
   model?: string;
+  /** P1-6：主模型过载时的降级模型 → --fallback-model（缺省读 SLOCK_AGENT_FALLBACK_MODEL） */
+  fallbackModel?: string;
   /** P0-1/P0-2：生效权限档位（undefined/whitelist = --allowedTools；host = +stdio 审批；full = bypassPermissions） */
   permissionMode?: ClaudePermissionMode;
   /** P0-3：`--mcp-config` 文件路径（slockDir()/mcp/<agent>.json；不写 cwd .mcp.json） */
@@ -86,6 +88,10 @@ export interface PersistentClaudeOpts {
   /** A2：resume 早退判定窗口（默认 SLOCK_RESUME_GRACE_MS=3000；测试可调小） */
   resumeGraceMs?: number;
   turnTimeoutMs?: number; // 单回合卡死保护（默认 300s，SLOCK_PERSISTENT_TURN_MS 覆盖）
+  /** P1-7：工具开洞期间（tool_use 未配 tool_result）的沉默看门狗阈值（默认 30min，SLOCK_PERSISTENT_TOOL_MS 覆盖） */
+  toolTimeoutMs?: number;
+  /** P1-7：后台任务跟踪记录的安全 TTL（默认 2h），防止异常孤儿后台任务永久阻塞空闲回收 */
+  bgTaskMaxAgeMs?: number;
   /** P0-2：host 审批挂起超时（默认 10min，SLOCK_APPROVAL_TIMEOUT_MS 覆盖；超时自动 deny 解挂） */
   approvalTimeoutMs?: number;
   /** P0-2：cancelTurn 等待 CLI 吐出 result 的宽限（默认 5s；测试可调小） */
@@ -171,6 +177,11 @@ export class PersistentClaude {
   private ctrlSeq = 0;
   /** P0-2：当前回合挂起等待机主应答的入向 `control_request`（requestId → 条目） */
   private pendingControls = new Map<string, { req: ClaudeControlRequest; timer: ReturnType<typeof setTimeout> }>();
+  /** P1-7：当前回合尚未闭合的 tool_use id 集合——非空时看门狗切到长工具阈值（默认 30min） */
+  private openToolUseIds = new Set<string>();
+  /** P1-7：进程内登记的存活后台任务（run_in_background / task_started）——空闲回收守卫 */
+  private activeBgTasks = new Map<string, { startedAt: number; label: string }>();
+  private bgSeq = 0;
   alive = false;
 
   constructor(private opts: PersistentClaudeOpts) {
@@ -256,13 +267,22 @@ export class PersistentClaude {
     const obsCfg = loadDaemonEnv();
     if (obsCfg.forwardSubagentText) args.push("--forward-subagent-text");
     if (obsCfg.includeHookEvents) args.push("--include-hook-events");
-    // A1.1：沿用 agent-runtime-spawn.ts 的保守校验，防注入/坏值。
+    // A1.1 / P1-6：放宽接受 `sonnet[1m]` 等别名与 Bedrock/Vertex 模型 ID，仍防注入/坏值。
     const configuredModel = this.opts.model;
-    if (configuredModel && /^[a-z0-9._-]+$/i.test(configuredModel)) {
+    let appliedModel: string | undefined;
+    if (configuredModel && isValidClaudeModel(configuredModel)) {
       args.push("--model", configuredModel);
+      appliedModel = configuredModel;
       console.log(`${this.tag()} spawning with --model ${configuredModel}`);
     } else if (configuredModel) {
       console.warn(`${this.tag()} ignoring invalid --model value: ${configuredModel}`);
+    }
+    const configuredFallback = this.opts.fallbackModel ?? obsCfg.agentFallbackModel ?? undefined;
+    if (configuredFallback && isValidClaudeModel(configuredFallback) && configuredFallback !== appliedModel) {
+      args.push("--fallback-model", configuredFallback);
+      console.log(`${this.tag()} spawning with --fallback-model ${configuredFallback}`);
+    } else if (configuredFallback && !isValidClaudeModel(configuredFallback)) {
+      console.warn(`${this.tag()} ignoring invalid --fallback-model value: ${configuredFallback}`);
     }
     // A2：温启动——恢复上次 stream-json 会话（空闲回收 / daemon 重启 / crash
     // 后不走全量失忆冷启动）。SLOCK_SESSION_RESUME=0 关闭（与 PTY 同语义）。
@@ -518,6 +538,8 @@ export class PersistentClaude {
       this.startupTimer = null;
     }
     this.clearAllPendingControls("exit");
+    this.openToolUseIds.clear();
+    this.activeBgTasks.clear();
     this.detachProcListeners();
     this.proc = null;
     this.alive = false;
@@ -571,6 +593,69 @@ export class PersistentClaude {
       if (this.resolveControl(id, { behavior: "deny", message })) any = true;
     }
     return any;
+  }
+
+  /**
+   * P1-7：判断当前常驻进程是否存在存活中的后台任务（`run_in_background` / `task_started`）。
+   * 超过 `bgTaskMaxAgeMs`（默认 2h）的陈旧条目自动过期，防异常孤儿任务永久阻断空闲回收。
+   */
+  hasActiveBackgroundTasks(now = Date.now()): boolean {
+    if (!this.alive || this.activeBgTasks.size === 0) return false;
+    const maxAge = this.opts.bgTaskMaxAgeMs ?? 2 * 60 * 60 * 1000;
+    for (const [id, entry] of this.activeBgTasks.entries()) {
+      if (now - entry.startedAt > maxAge) this.activeBgTasks.delete(id);
+    }
+    return this.activeBgTasks.size > 0;
+  }
+
+  /** P1-7：跟踪流事件中的工具开闭（tool_use/tool_result）与后台任务启停（run_in_background/task_*） */
+  private trackToolAndBgLifecycle(ev: ClaudeStreamEvent): boolean {
+    const hadOpenTools = this.openToolUseIds.size > 0;
+    if (ev.type === "assistant") {
+      const blocks = Array.isArray(ev.message?.content) ? ev.message.content : [];
+      for (const b of blocks) {
+        if (!isPlainObject(b) || b.type !== "tool_use") continue;
+        const toolId = typeof b.id === "string" && b.id ? b.id : undefined;
+        const toolName = typeof b.name === "string" ? b.name : "";
+        const input = isPlainObject(b.input) ? b.input : undefined;
+        if (toolId) this.openToolUseIds.add(toolId);
+        if (input?.run_in_background === true) {
+          const bgKey = toolId ?? `bg_${++this.bgSeq}`;
+          this.activeBgTasks.set(bgKey, { startedAt: Date.now(), label: toolName || "background" });
+        }
+        if (toolName === "TaskStop" && typeof input?.task_id === "string" && input.task_id) {
+          this.activeBgTasks.delete(input.task_id);
+        }
+      }
+    } else if (ev.type === "user") {
+      const blocks = Array.isArray(ev.message?.content) ? ev.message.content : [];
+      for (const b of blocks) {
+        if (!isPlainObject(b) || b.type !== "tool_result") continue;
+        if (typeof b.tool_use_id === "string" && b.tool_use_id) {
+          this.openToolUseIds.delete(b.tool_use_id);
+        }
+      }
+    } else if (ev.type === "system") {
+      if (ev.subtype === "task_started") {
+        if (typeof ev.tool_use_id === "string" && ev.tool_use_id) {
+          this.activeBgTasks.delete(ev.tool_use_id);
+        }
+        const taskId = typeof ev.task_id === "string" && ev.task_id ? ev.task_id : `bg_${++this.bgSeq}`;
+        const label =
+          typeof ev.description === "string" && ev.description ? ev.description : (ev.summary ?? "background task");
+        this.activeBgTasks.set(taskId, { startedAt: Date.now(), label });
+      } else if (
+        ev.subtype === "task_notification" ||
+        ev.subtype === "task_completed" ||
+        ev.subtype === "task_stopped"
+      ) {
+        if (typeof ev.task_id === "string" && ev.task_id) this.activeBgTasks.delete(ev.task_id);
+        if (typeof ev.tool_use_id === "string" && ev.tool_use_id) this.activeBgTasks.delete(ev.tool_use_id);
+      }
+    } else if (ev.type === "result") {
+      this.openToolUseIds.clear();
+    }
+    return hadOpenTools !== this.openToolUseIds.size > 0;
   }
 
   /**
@@ -673,6 +758,7 @@ export class PersistentClaude {
       return;
     }
     this.busy = true;
+    this.openToolUseIds.clear();
     next.gen = this.procGen;
     this.activeTurn = next;
     const payload = JSON.stringify({ type: "user", message: { role: "user", content: next.content } }) + "\n";
@@ -705,7 +791,10 @@ export class PersistentClaude {
   private armTurnTimer(): void {
     this.clearTurnTimer();
     if (this.pendingControls.size > 0) return;
-    const timeout = this.opts.turnTimeoutMs ?? loadDaemonEnv().persistentTurnMs;
+    const baseTimeout = this.opts.turnTimeoutMs ?? loadDaemonEnv().persistentTurnMs;
+    const toolTimeout = this.opts.toolTimeoutMs ?? loadDaemonEnv().persistentToolMs;
+    // P1-7：存在未闭合 tool_use 时启用工具感知长阈值（默认 30min），避免 relay 无心跳误杀长命令
+    const timeout = this.openToolUseIds.size > 0 ? Math.max(baseTimeout, toolTimeout) : baseTimeout;
     const turn = this.activeTurn;
     const gen = this.procGen;
     this.turnTimer = setTimeout(() => {
@@ -850,6 +939,11 @@ export class PersistentClaude {
             return;
           }
           this.spawnSawEvent = true;
+          // P1-7：跟踪 tool_use/tool_result 开闭与后台任务启停；若工具开闭态切换则按新阈值重装看门狗
+          const toolStateChanged = this.trackToolAndBgLifecycle(ev);
+          if (toolStateChanged && this.busy && this.pendingControls.size === 0 && ev.type !== "result") {
+            this.armTurnTimer();
+          }
           // A2：学到本进程 session_id——之后若进程被杀（沉默超时 / crash），
           // 下一次 spawnProc 用 --resume 接回同一会话，不丢记忆。
           if (ev.type === "system" && typeof ev.session_id === "string" && ev.session_id) {

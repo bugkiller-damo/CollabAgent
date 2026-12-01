@@ -25,6 +25,15 @@ import { parseClaudePermissionMode } from "@collabagent/shared";
 // P0-3/G7：2.1.274 实测 `--effort` 接受 low|medium|high|xhigh|max 全五值
 export type AgentEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
+/**
+ * P1-6：Claude `--model` / `--fallback-model` 合法值校验——
+ * 放宽支持 `[1m]` 上下文别名（2.1.325 探针 #6 实测接受 `sonnet[1m]`）以及 Bedrock/Vertex
+ * 模型 ID 中的 `:` / `/`；仍禁止以 `-` 开头（防旗标注入）及一切空白/shell 元字符。
+ */
+export const CLAUDE_MODEL_RE = /^[a-z0-9][a-z0-9._:/[\]-]{0,127}$/i;
+export const isValidClaudeModel = (raw: string | undefined): raw is string =>
+  typeof raw === "string" && CLAUDE_MODEL_RE.test(raw);
+
 /** claude `--allowedTools` 默认集合（O12）。`SLOCK_AGENT_ALLOWED_TOOLS` 可覆盖。
  *  A7.4：补 Task/WebFetch/WebSearch/NotebookEdit/NotebookRead——A0 实测权限
  *  拒绝会即时返回（不挂回合），放行这些工具不再有无响应风险。
@@ -53,6 +62,8 @@ export const DAEMON_ENV_DEFAULTS = {
   dispatchInflightMs: 360_000,
   dispatchMaxRetries: 3,
   persistentTurnMs: 300_000,
+  persistentToolMs: 1_800_000,
+  startupTimeoutMs: 15_000,
   approvalTimeoutMs: 600_000,
   resumeGraceMs: 3_000,
   sessionCaptureDelayMs: 5_000,
@@ -68,6 +79,7 @@ export const DAEMON_ENV_DEFAULTS = {
   claudePermissionProfile: "whitelist" as ClaudePermissionMode,
   allowUserMcp: true,
   agentEffort: "medium" as AgentEffort,
+  agentFallbackModel: null as string | null,
   agentEnvExtra: [] as string[],
   forwardSubagentText: false,
   includeHookEvents: false,
@@ -121,6 +133,10 @@ export type DaemonEnv = {
   dispatchMaxRetries: number;
   /** `SLOCK_PERSISTENT_TURN_MS`：PersistentClaude 沉默超时 */
   persistentTurnMs: number;
+  /** `SLOCK_PERSISTENT_TOOL_MS`：P1-7 工具开洞期间（tool_use 未配 tool_result）的沉默看门狗阈值（默认 30min） */
+  persistentToolMs: number;
+  /** `SLOCK_STARTUP_TIMEOUT_MS`：P1-7 headless spawn 启动保护超时（默认 15s） */
+  startupTimeoutMs: number;
   /** `SLOCK_APPROVAL_TIMEOUT_MS`：P0-2 host 档审批挂起超时（默认 10min；超时自动 deny 解挂） */
   approvalTimeoutMs: number;
   /** `SLOCK_RESUME_GRACE_MS`：resume 快速失败判定窗口（PTY 与 headless persistent 共用；测试向） */
@@ -151,6 +167,8 @@ export type DaemonEnv = {
   allowUserMcp: boolean;
   /** `SLOCK_AGENT_EFFORT`：`low` / `medium` / `high` / `xhigh` / `max`，非法回落 medium */
   agentEffort: AgentEffort;
+  /** `SLOCK_AGENT_FALLBACK_MODEL`：P1-6 主模型过载/不可用时传给 `--fallback-model`（经 isValidClaudeModel 校验） */
+  agentFallbackModel: string | null;
   /**
    * `SLOCK_ENV_EXTRA`：逗号/空格分隔的额外 env 键名白名单（A7.5）——
    * 在 agent-env-whitelist 基础上追加放行这些键的当前值；`SLOCK_*` 开头或
@@ -235,6 +253,8 @@ export const loadDaemonEnv = (env: NodeJS.ProcessEnv = process.env): DaemonEnv =
     dispatchInflightMs: parsePositiveInt(env.SLOCK_DISPATCH_INFLIGHT_MS, DAEMON_ENV_DEFAULTS.dispatchInflightMs),
     dispatchMaxRetries: parsePositiveInt(env.SLOCK_DISPATCH_MAX_RETRIES, DAEMON_ENV_DEFAULTS.dispatchMaxRetries),
     persistentTurnMs: parsePositiveInt(env.SLOCK_PERSISTENT_TURN_MS, DAEMON_ENV_DEFAULTS.persistentTurnMs),
+    persistentToolMs: parsePositiveInt(env.SLOCK_PERSISTENT_TOOL_MS, DAEMON_ENV_DEFAULTS.persistentToolMs),
+    startupTimeoutMs: parsePositiveInt(env.SLOCK_STARTUP_TIMEOUT_MS, DAEMON_ENV_DEFAULTS.startupTimeoutMs),
     approvalTimeoutMs: parsePositiveInt(env.SLOCK_APPROVAL_TIMEOUT_MS, DAEMON_ENV_DEFAULTS.approvalTimeoutMs),
     resumeGraceMs: parsePositiveInt(env.SLOCK_RESUME_GRACE_MS, DAEMON_ENV_DEFAULTS.resumeGraceMs),
     sessionCaptureDelayMs: parsePositiveInt(
@@ -259,6 +279,10 @@ export const loadDaemonEnv = (env: NodeJS.ProcessEnv = process.env): DaemonEnv =
     claudePermissionProfile: parseClaudePermissionMode(env.SLOCK_CLAUDE_PERMISSION_PROFILE) ?? "whitelist",
     allowUserMcp: env.SLOCK_AGENT_ALLOW_USER_MCP !== "0",
     agentEffort: parseAgentEffort(env.SLOCK_AGENT_EFFORT),
+    agentFallbackModel: (() => {
+      const v = env.SLOCK_AGENT_FALLBACK_MODEL?.trim();
+      return v && isValidClaudeModel(v) ? v : null;
+    })(),
     agentEnvExtra: parseEnvNameList(env.SLOCK_ENV_EXTRA),
     forwardSubagentText: env.SLOCK_FORWARD_SUBAGENT_TEXT === "1",
     includeHookEvents: env.SLOCK_INCLUDE_HOOK_EVENTS === "1",

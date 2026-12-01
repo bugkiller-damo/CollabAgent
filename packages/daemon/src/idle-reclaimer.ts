@@ -113,6 +113,12 @@ export const reclaimIdleAgent = (opts: {
   }
 
   const session = persistentSessions.get(name);
+  // P1-7：存在存活中的后台任务（run_in_background / task_started）时跳过空闲回收，
+  // 保留跟踪并在后续扫描再试，避免把后台长任务连同常驻进程一起静默杀死。
+  if (session?.hasActiveBackgroundTasks?.()) {
+    console.log(`[IdleReclaimer] @${name} has active background task(s), skip reclaim`);
+    return false;
+  }
   if (session) {
     session.stop();
     persistentSessions.delete(name);

@@ -883,4 +883,96 @@ describe("P0-2：control 协议（can_use_tool / AskUserQuestion / interrupt / �
       else process.env.SLOCK_INCLUDE_HOOK_EVENTS = prevHook;
     }
   });
+
+  it("P1-6：支持 sonnet[1m] 括号别名与 --fallback-model（同主模型时不重复传）", async () => {
+    const d1 = makeDriver({ model: "sonnet[1m]", fallbackModel: "haiku" });
+    const p1 = d1.sendTurn("hi");
+    await flush(15);
+    const argv1 = spawnArgvText(0);
+    expect(argv1).toContain("--model sonnet[1m]");
+    expect(argv1).toContain("--fallback-model haiku");
+    emitLine(lastProc(), { type: "result", subtype: "success" });
+    await p1;
+    d1.stop();
+
+    const d2 = makeDriver({ model: "sonnet[1m]", fallbackModel: "sonnet[1m]" });
+    const p2 = d2.sendTurn("hi");
+    await flush(15);
+    expect(spawnArgvText(1)).not.toContain("--fallback-model");
+    emitLine(lastProc(), { type: "result", subtype: "success" });
+    await p2;
+    d2.stop();
+  });
+
+  it("P1-7：工具感知看门狗——tool_use 开洞期间放宽至 toolTimeoutMs 不误杀，tool_result 闭合后恢复 turnTimeoutMs", async () => {
+    const d = makeDriver({ turnTimeoutMs: 45, toolTimeoutMs: 400 });
+    const p1 = d.sendTurn("long tool");
+    await flush(15);
+    // 发出 tool_use 进入工具开洞状态
+    emitLine(lastProc(), {
+      type: "assistant",
+      message: { id: "m1", content: [{ type: "tool_use", id: "tu-long", name: "Bash", input: { command: "sleep" } }] },
+    });
+    // 等待远超 turnTimeoutMs(45ms)，但未超 toolTimeoutMs(400ms) → 进程不得被杀
+    await flush(110);
+    expect(lastProc().kill).not.toHaveBeenCalled();
+    expect(d.alive).toBe(true);
+
+    // 回灌 tool_result 闭合工具 → 恢复 45ms 常规看门狗；随后立刻沉默 >80ms 触发超时保护
+    const p1Rejected = expect(p1).rejects.toThrow(/silence-timeout/);
+    emitLine(lastProc(), {
+      type: "user",
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-long", content: "done" }] },
+    });
+    await flush(90);
+    await p1Rejected;
+    expect(lastProc().kill).toHaveBeenCalledTimes(1);
+  });
+
+  it("P1-7：后台任务跟踪（run_in_background / task_started / task_notification / TTL 过期）", async () => {
+    const d = makeDriver({ bgTaskMaxAgeMs: 1000 });
+    const p1 = d.sendTurn("bg job");
+    await flush(15);
+    expect(d.hasActiveBackgroundTasks()).toBe(false);
+
+    // 1. run_in_background 登记
+    emitLine(lastProc(), {
+      type: "assistant",
+      message: {
+        id: "m1",
+        content: [
+          { type: "tool_use", id: "tu-bg-1", name: "Bash", input: { command: "npm run dev", run_in_background: true } },
+        ],
+      },
+    });
+    expect(d.hasActiveBackgroundTasks()).toBe(true);
+
+    // 2. task_started 接管为正式 task_id；回合结束后仍保持存活标记
+    emitLine(lastProc(), {
+      type: "system",
+      subtype: "task_started",
+      task_id: "bg-task-1",
+      tool_use_id: "tu-bg-1",
+      description: "dev server",
+    });
+    emitLine(lastProc(), { type: "result", subtype: "success" });
+    await p1;
+    expect(d.hasActiveBackgroundTasks()).toBe(true);
+
+    // 3. task_notification 到达后清空标记
+    emitLine(lastProc(), {
+      type: "system",
+      subtype: "task_notification",
+      task_id: "bg-task-1",
+      status: "completed",
+      summary: "ok",
+    });
+    expect(d.hasActiveBackgroundTasks()).toBe(false);
+
+    // 4. 陈旧条目超 bgTaskMaxAgeMs 自动过期
+    emitLine(lastProc(), { type: "system", subtype: "task_started", task_id: "bg-stale", description: "orphan" });
+    expect(d.hasActiveBackgroundTasks(Date.now())).toBe(true);
+    expect(d.hasActiveBackgroundTasks(Date.now() + 2000)).toBe(false);
+    d.stop();
+  });
 });
