@@ -25,7 +25,18 @@ messages between them.
   15s 去重 + 忙碌合并。
 - **安全**：scoped runtime token（server 侧 mint/吊销 + `agent-token-file.ts` 0600；
   本地 `agent-tokens.ts` 注册表已删——`issue()` 零调用，吊销全由 server 承担，2026-09-20 H1）、
-  `--allowedTools` 白名单 fail-closed（`command-presets.ts`）、env 白名单默认开启（A2 / P0.4；`SLOCK_ENV_INHERIT=1` 排障回退）。
+  `--allowedTools` 白名单 fail-closed（`command-presets.ts`；P0-1 2026-11-04：per-agent
+  `runtime_profile.permissionMode` whitelist|full（host 预留待 P0-2），full = `--permission-mode bypassPermissions`，
+  owner-only PATCH + 审计 `agent.permission_mode.change`；whitelist 档自动并入用户 MCP 前缀
+  `claude-user-mcp.ts`；旋钮 `SLOCK_CLAUDE_PERMISSION_PROFILE` / `SLOCK_AGENT_DISALLOWED_TOOLS` /
+  `SLOCK_AGENT_ALLOW_USER_MCP=0`）、env 白名单默认开启（A2 / P0.4；`SLOCK_ENV_INHERIT=1` 排障回退）。
+- **Claude spawn 注入（P0-3，2026-11-04）**：headless 不再往 cwd 写 `.mcp.json` / `.claude/settings.local.json`——
+  MCP 经 `--mcp-config=<slockDir>/mcp/<agent>.json`、effort 经每 spawn `--effort`（`SLOCK_AGENT_EFFORT`
+  low|medium|high|xhigh|max，默认 medium）；spawn 时 `cleanupLegacyWorkspaceClaudeFiles` 清专属工作区遗留文件
+  （CLAUDE.md → `CLAUDE.md.pty-legacy`，不删）。per-agent `runtime_profile.projectDir` / `addDirs`（owner-only PATCH +
+  审计 `agent.project_dir.change`，路径仅 owner 可见）→ cwd=项目 + `--add-dir=`（专属工作区随之 add-dir）；
+  daemon 侧 `agent-project-dir.ts` 校验，无效回落专属工作区；不得在 slock 状态目录内/包含它（从仓库根跑 daemon
+  时要把 `SLOCK_STATE_DIR` 指到项目外）。冻结 PTY 路径不认 projectDir，仍写旧文件。
 - **状态机**：`agent-runtime-state.ts` 五态（uninit/idle/starting/working/stopped）。
 - **观察**：stream-json 事件 → `agent-observation.ts` 观察帧 → WS 进 web 面板；
   tool_call 经 C1 进审计流。
@@ -109,6 +120,7 @@ pnpm vitest run          # packages/daemon 测试（47 文件 / 497 用例）
 
 | 文档 | 用途 |
 |------|------|
+| `docs/2026-10-29/01-claude-cli-parity-analysis.md` | **daemon ↔ Claude CLI 能力对齐分析：G1~G12 差距（白名单/control 协议/env/cwd/多模态等）+ P0~P2 优化方案 + whitelist/host/full profile 矩阵 + 实机探针清单**（原始取证 `_claude-cli-raw-findings.md`） |
 | `docs/2026-10-27/01-bridge-runtime-内部开发者指南.md` | **bridge runtime（SARP/1）内部开发者指南：架构/协议生命周期/SDK API/manifest/排障全解 + 实机输出** |
 | `docs/2026-10-23/01-daemon-global-install-distribution.md` | **daemon 全局安装与分发设计（raft 式 `irm|iex` + 全局 `slock`；S1 产物化 + S2 npm 全局装已落地，S3~S5 未动工）** |
 | `docs/2026-10-13/01-bridge-runtime统一与自建agent改造方案.md` | **bridge runtime 统一（langchain/langgraph → `bridge`）+ 自建 agent 适配缺口修复（WP1~WP12，已落地）** |

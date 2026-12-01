@@ -164,6 +164,11 @@ export interface PersonProfile {
   model?: string;
   /** Phase 4：bridge runtime 的本机 manifest entrypoint id（非 bridge 为空） */
   entrypoint?: string;
+  /** P0-1：claude 权限档位（缺省 = whitelist） */
+  permissionMode?: ClaudePermissionMode;
+  /** P0-3：claude 项目目录/附加目录——仅向 agent owner 透出（路径是机主隐私） */
+  projectDir?: string;
+  addDirs?: string[];
   /** @deprecated 用 presence；值为值班且办公室开门 */
   isOnline?: boolean;
   duty?: AgentDuty;
@@ -401,10 +406,22 @@ export interface ObservationFrame {
   };
 }
 
+/** claude agent 权限档位（P0-1）：whitelist=现状默认 / host=人工审批（需 P0-2）/ full=bypassPermissions */
+export type ClaudePermissionMode = "whitelist" | "host" | "full";
+export const CLAUDE_PERMISSION_MODES: readonly ClaudePermissionMode[] = ["whitelist", "host", "full"];
+export function parseClaudePermissionMode(v: unknown): ClaudePermissionMode | undefined {
+  return v === "whitelist" || v === "host" || v === "full" ? v : undefined;
+}
+
 export interface AgentRuntimeProfile {
   runtime?: string;
   model?: string;
   entrypoint?: string;
+  permissionMode?: ClaudePermissionMode;
+  /** P0-3：claude 专属——agent 工作目录（本机绝对路径；无效时 daemon 回落专属工作区） */
+  projectDir?: string;
+  /** P0-3：claude 专属——附加可读目录（--add-dir；cap 10） */
+  addDirs?: string[];
 }
 
 /** agent:start 的 config 变体（agents.ts 创建 / agents-public.ts PATCH） */
@@ -415,6 +432,9 @@ export interface WsAgentStartConfig {
   runtime?: string;
   model?: string;
   entrypoint?: string;
+  permissionMode?: ClaudePermissionMode;
+  projectDir?: string;
+  addDirs?: string[];
   runtime_profile?: AgentRuntimeProfile;
 }
 

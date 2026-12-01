@@ -19,13 +19,20 @@
  * whitelist，no-op）。
  */
 
-export type AgentEffort = "low" | "medium" | "high";
+import type { ClaudePermissionMode } from "@collabagent/shared";
+import { parseClaudePermissionMode } from "@collabagent/shared";
+
+// P0-3/G7：2.1.274 实测 `--effort` 接受 low|medium|high|xhigh|max 全五值
+export type AgentEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 /** claude `--allowedTools` 默认集合（O12）。`SLOCK_AGENT_ALLOWED_TOOLS` 可覆盖。
  *  A7.4：补 Task/WebFetch/WebSearch/NotebookEdit/NotebookRead——A0 实测权限
- *  拒绝会即时返回（不挂回合），放行这些工具不再有无响应风险。 */
+ *  拒绝会即时返回（不挂回合），放行这些工具不再有无响应风险。
+ *  P0-1：补 Skill/TaskOutput/TaskStop/WaitForMcpServers——2.1.274 实机探针
+ *  显示 init.tools 的真实名是 TaskOutput/TaskStop（旧名 BashOutput/KillShell
+ *  在该版本不存在，故不补）；保留所有旧名以兼容老版本 CLI。 */
 export const DEFAULT_AGENT_ALLOWED_TOOLS =
-  "Bash,Read,Write,Edit,MultiEdit,Glob,Grep,LS,TodoWrite,Task,WebFetch,WebSearch,NotebookEdit,NotebookRead,mcp__slock";
+  "Bash,Read,Write,Edit,MultiEdit,Glob,Grep,LS,TodoWrite,Task,WebFetch,WebSearch,NotebookEdit,NotebookRead,Skill,TaskOutput,TaskStop,WaitForMcpServers,mcp__slock";
 
 export const DAEMON_ENV_DEFAULTS = {
   usePty: false,
@@ -53,6 +60,9 @@ export const DAEMON_ENV_DEFAULTS = {
   costBudgetUsd: null as number | null,
   costReport: true,
   agentAllowedTools: DEFAULT_AGENT_ALLOWED_TOOLS,
+  agentDisallowedTools: "",
+  claudePermissionProfile: "whitelist" as ClaudePermissionMode,
+  allowUserMcp: true,
   agentEffort: "medium" as AgentEffort,
   agentEnvExtra: [] as string[],
   experimentalBridgeRuntimes: false,
@@ -111,7 +121,13 @@ export type DaemonEnv = {
   costReport: boolean;
   /** `SLOCK_AGENT_ALLOWED_TOOLS`：覆盖默认 `--allowedTools` */
   agentAllowedTools: string;
-  /** `SLOCK_AGENT_EFFORT`：`low` / `medium` / `high`，非法回落 medium */
+  /** `SLOCK_AGENT_DISALLOWED_TOOLS`：追加 `--disallowedTools`（P0-1，逗号分隔，所有档位生效） */
+  agentDisallowedTools: string;
+  /** `SLOCK_CLAUDE_PERMISSION_PROFILE`：daemon 默认档位 whitelist/host/full，非法/空 → whitelist */
+  claudePermissionProfile: ClaudePermissionMode;
+  /** `SLOCK_AGENT_ALLOW_USER_MCP=0`：关掉「用户 MCP server 前缀自动进白名单」（P0-1，默认开） */
+  allowUserMcp: boolean;
+  /** `SLOCK_AGENT_EFFORT`：`low` / `medium` / `high` / `xhigh` / `max`，非法回落 medium */
   agentEffort: AgentEffort;
   /**
    * `SLOCK_ENV_EXTRA`：逗号/空格分隔的额外 env 键名白名单（A7.5）——
@@ -155,9 +171,11 @@ export const parseEnvNameList = (raw: string | undefined): string[] => [
   ),
 ];
 
+const AGENT_EFFORTS: readonly AgentEffort[] = ["low", "medium", "high", "xhigh", "max"];
+
 const parseAgentEffort = (raw: string | undefined): AgentEffort => {
-  const v = (raw || DAEMON_ENV_DEFAULTS.agentEffort).toLowerCase();
-  return v === "low" || v === "medium" || v === "high" ? v : DAEMON_ENV_DEFAULTS.agentEffort;
+  const v = (raw || DAEMON_ENV_DEFAULTS.agentEffort).toLowerCase() as AgentEffort;
+  return AGENT_EFFORTS.includes(v) ? v : DAEMON_ENV_DEFAULTS.agentEffort;
 };
 
 /**
@@ -201,6 +219,9 @@ export const loadDaemonEnv = (env: NodeJS.ProcessEnv = process.env): DaemonEnv =
     costBudgetUsd: parseCostBudgetUsd(env.SLOCK_COST_BUDGET_USD),
     costReport: env.SLOCK_COST_REPORT !== "0",
     agentAllowedTools: tools.length > 0 ? tools : DEFAULT_AGENT_ALLOWED_TOOLS,
+    agentDisallowedTools: (env.SLOCK_AGENT_DISALLOWED_TOOLS ?? "").trim(),
+    claudePermissionProfile: parseClaudePermissionMode(env.SLOCK_CLAUDE_PERMISSION_PROFILE) ?? "whitelist",
+    allowUserMcp: env.SLOCK_AGENT_ALLOW_USER_MCP !== "0",
     agentEffort: parseAgentEffort(env.SLOCK_AGENT_EFFORT),
     agentEnvExtra: parseEnvNameList(env.SLOCK_ENV_EXTRA),
     experimentalBridgeRuntimes: env.SLOCK_EXPERIMENTAL_BRIDGE_RUNTIMES === "1",

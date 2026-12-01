@@ -110,6 +110,14 @@ export interface AgentRuntimeOpenOptions {
    * 启动命令——openSession 只收到稳定 ID，命令/路径不随 profile 流动。
    */
   entrypoint?: string;
+  /** P0-1：claude 生效权限档位（仅 claude driver 消费；缺省 = whitelist 语义） */
+  permissionMode?: "whitelist" | "full";
+  /** P0-3：claude 专属——`--mcp-config` 文件路径（slockDir()/mcp/<agent>.json） */
+  mcpConfigFile?: string;
+  /** P0-3：claude 专属——`--add-dir` 目录列表（已 resolve 的绝对路径） */
+  addDirs?: string[];
+  /** P0-3/G7：claude 专属——`--effort` 值（spawn 时读 loadDaemonEnv().agentEffort） */
+  effort?: string;
   resumeSessionRef?: string;
   onResumeFailed?: (sessionRef: string) => void;
   onEvent: (event: AgentRuntimeEvent) => void;

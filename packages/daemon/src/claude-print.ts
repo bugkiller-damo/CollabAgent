@@ -30,11 +30,33 @@ export function claudePrint(
   cwd?: string,
   onStreamEvent?: (ev: ClaudeStreamEvent) => void,
   model?: string,
+  /** P0-1：生效权限档位（undefined/whitelist = --allowedTools；full = bypassPermissions） */
+  permissionMode?: "whitelist" | "full",
+  /** P0-3：`--mcp-config` 文件路径 / `--add-dir` 列表 / `--effort` 值 */
+  mcpConfigFile?: string,
+  addDirs?: string[],
+  effort?: string,
 ): Promise<ClaudePrintResult> {
   return new Promise((resolve) => {
     const cmd = resolveClaudeBinary();
     // O12：显式工具白名单替代 --dangerously-skip-permissions（见 command-presets.ts）
-    const args = ["--print", "--output-format", "stream-json", "--verbose", ...getClaudePermissionArgs()];
+    // P0-1：full 档换 bypassPermissions；whitelist 档按 cwd 并用户 MCP 前缀。
+    if (permissionMode === "full") {
+      console.warn(
+        "[ClaudePrint] WARNING: permission profile FULL (--permission-mode bypassPermissions): agent can run any tool with the machine owner's privileges",
+      );
+    }
+    const args = [
+      "--print",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      ...getClaudePermissionArgs({ mode: permissionMode, cwd }),
+    ];
+    // P0-3/G7：MCP/目录/effort 旗标注入（与 persistent 同序）
+    if (mcpConfigFile) args.push(`--mcp-config=${mcpConfigFile}`);
+    for (const d of addDirs ?? []) args.push(`--add-dir=${d}`);
+    if (effort) args.push("--effort", effort);
     if (sessionId) args.push("--resume", sessionId);
     // A1.1：与 persistent 路径同一校验，防注入/坏值。
     if (model && /^[a-z0-9._-]+$/i.test(model)) {

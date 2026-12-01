@@ -538,3 +538,105 @@ describe("Phase 1: agent runtime_profile entrypoint", () => {
     expect(rp.entrypoint).toBeUndefined();
   });
 });
+
+describe("P0-1: agent permissionMode 档位", () => {
+  it("set full → 存续；model-only PATCH 保留；null 清除；host/垃圾/非 claude → 400；变更记审计", async () => {
+    const owner = await registerUser();
+    const comp = await ensureTestComputer(owner);
+    const created = await api("/api/agents", {
+      method: "POST",
+      cookie: owner.cookie,
+      csrf: owner.csrf,
+      body: { name: "pm_" + uniqHandle(), displayName: "PM", serverId: comp.serverId },
+    });
+    expect(created.status).toBe(200);
+    const id = created.data.agent.id as string;
+    const patch = (body: Record<string, unknown>) =>
+      api(`/api/agents/${id}`, { method: "PATCH", cookie: owner.cookie, csrf: owner.csrf, body });
+    const auditRows = () =>
+      sql`SELECT verb, payload FROM events WHERE object_id = ${id} AND verb = ${"agent.permission_mode.change"} ORDER BY id`;
+
+    // 设置 full → runtime_profile 存续档位
+    const p1 = await patch({ permissionMode: "full" });
+    expect(p1.status).toBe(200);
+    expect(p1.data.agent.runtime_profile.permissionMode).toBe("full");
+
+    // model-only PATCH 不抹掉存量档位
+    const p2 = await patch({ model: "haiku" });
+    expect(p2.status).toBe(200);
+    expect(p2.data.agent.runtime_profile.permissionMode).toBe("full");
+
+    // 无变化 PATCH（同值）不再记审计
+    const before = (await auditRows()).length;
+    const p3 = await patch({ permissionMode: "full" });
+    expect(p3.status).toBe(200);
+    expect((await auditRows()).length).toBe(before);
+
+    // null 显式清除 → 回默认（键消失）
+    const p4 = await patch({ permissionMode: null });
+    expect(p4.status).toBe(200);
+    expect(p4.data.agent.runtime_profile.permissionMode).toBeUndefined();
+
+    // host 未开放 / 非法值 / 非 claude runtime 显式设档 → 400
+    const host = await patch({ permissionMode: "host" });
+    expect(host.status).toBe(400);
+    expect(host.data.code).toBe("permission_mode_unsupported");
+    const bad = await patch({ permissionMode: "bogus" });
+    expect(bad.status).toBe(400);
+    expect(bad.data.code).toBe("permission_mode_invalid");
+    const nonClaude = await patch({ runtime: "bridge", permissionMode: "full" });
+    expect(nonClaude.status).toBe(400);
+    expect(nonClaude.data.code).toBe("permission_mode_runtime");
+
+    // 审计：whitelist→full、full→whitelist 两条变化事件
+    const events = await auditRows();
+    expect(events.length).toBeGreaterThanOrEqual(2);
+    expect(events[0].payload).toMatchObject({ from: "whitelist", to: "full" });
+    expect(events[1].payload).toMatchObject({ from: "full", to: "whitelist" });
+  });
+});
+
+describe("P0-3: agent projectDir/addDirs", () => {
+  it("set → 存续；无关 PATCH 保留；null 清除；非法/非 claude → 400；变更记审计", async () => {
+    const owner = await registerUser();
+    const comp = await ensureTestComputer(owner);
+    const created = await api("/api/agents", {
+      method: "POST",
+      cookie: owner.cookie,
+      csrf: owner.csrf,
+      body: { name: "pd_" + uniqHandle(), displayName: "PD", serverId: comp.serverId },
+    });
+    expect(created.status).toBe(200);
+    const id = created.data.agent.id as string;
+    const patch = (body: Record<string, unknown>) =>
+      api(`/api/agents/${id}`, { method: "PATCH", cookie: owner.cookie, csrf: owner.csrf, body });
+    const auditRows = () =>
+      sql`SELECT verb, payload FROM events WHERE object_id = ${id} AND verb = ${"agent.project_dir.change"} ORDER BY id`;
+
+    const p1 = await patch({ projectDir: "D:/proj", addDirs: ["D:/a", "D:/b"] });
+    expect(p1.status).toBe(200);
+    expect(p1.data.agent.runtime_profile.projectDir).toBe("D:/proj");
+    expect(p1.data.agent.runtime_profile.addDirs).toEqual(["D:/a", "D:/b"]);
+
+    // permissionMode-only PATCH 保留目录；反之亦然
+    const p2 = await patch({ permissionMode: "full" });
+    expect(p2.data.agent.runtime_profile.projectDir).toBe("D:/proj");
+    const p3 = await patch({ projectDir: "D:/other" });
+    expect(p3.data.agent.runtime_profile.permissionMode).toBe("full");
+
+    const p4 = await patch({ projectDir: null, addDirs: null });
+    expect(p4.data.agent.runtime_profile.projectDir).toBeUndefined();
+    expect(p4.data.agent.runtime_profile.addDirs).toBeUndefined();
+
+    const bad = await patch({ projectDir: "rel/path" });
+    expect(bad.status).toBe(400);
+    expect(bad.data.code).toBe("project_dir_invalid");
+    const badRt = await patch({ runtime: "bridge", projectDir: "D:/x" });
+    expect(badRt.status).toBe(400);
+    expect(badRt.data.code).toBe("project_dir_runtime");
+
+    const events = await auditRows();
+    expect(events.length).toBeGreaterThanOrEqual(2);
+    expect(events[0].payload).toMatchObject({ to: { projectDir: "D:/proj" } });
+  });
+});

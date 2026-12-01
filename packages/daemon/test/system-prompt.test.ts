@@ -216,3 +216,16 @@ describe("generateBridgeSystemPrompt（WP2：bridge worker 平台提示）", () 
     expect(none).toContain("如果你被设为");
   });
 });
+
+describe("P0-3：system prompt 项目目录模式", () => {
+  const AGENT = { name: "a", displayName: "A" };
+  it("不传 dirs → 与旧版逐字节一致", () => {
+    expect(generateSystemPrompt(AGENT)).toBe(generateSystemPrompt(AGENT, null, {}));
+  });
+  it("projectDir 模式含项目绝对路径 + 工作区绝对路径", () => {
+    const p = generateSystemPrompt(AGENT, null, { projectDir: "D:/proj", workspacePath: "D:/ws" });
+    expect(p).toContain("D:/proj");
+    expect(p).toContain("D:/ws/MEMORY.md");
+    expect(p).toContain("D:/ws/deliverables/");
+  });
+});

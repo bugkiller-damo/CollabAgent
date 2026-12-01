@@ -1,3 +1,5 @@
+import type { ClaudePermissionMode } from "@collabagent/shared";
+import { discoverClaudeMcpServerNames, mcpToolPrefix } from "./claude-user-mcp.js";
 import { DEFAULT_AGENT_ALLOWED_TOOLS, loadDaemonEnv } from "./config.js";
 import { DispatchError } from "./errors.js";
 import type { CommandPreset } from "./types/index.js";
@@ -19,9 +21,48 @@ import type { CommandPreset } from "./types/index.js";
  */
 export { DEFAULT_AGENT_ALLOWED_TOOLS };
 
-/** 每次调用读一次 env（测试可在 beforeEach 直接改 process.env 生效） */
-export function getClaudePermissionArgs(): string[] {
-  return [`--allowedTools=${loadDaemonEnv().agentAllowedTools}`];
+/** full 档 argv（P0-1）。STEP 0 实机探针（2.1.274）：`--permission-mode bypassPermissions`
+ *  单独即可生效；`--allow-dangerously-skip-permissions` 作为双保险带上——没有
+ *  `skipDangerousModePermissionPrompt` 用户设置的机器上非交互模式仍可能被拦。 */
+const FULL_PERMISSION_ARGS = ["--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions"];
+
+let hostModeWarned = false;
+
+/** P0-1：请求档位 → 生效档位（whitelist|full）。host 依赖 P0-2 control 协议，
+ *  本版回落 whitelist 并每进程 warn 一次；未显式请求时取 daemon env 默认档。 */
+export function resolveClaudePermissionMode(requested: ClaudePermissionMode | undefined): "whitelist" | "full" {
+  const mode = requested ?? loadDaemonEnv().claudePermissionProfile;
+  if (mode === "full") return "full";
+  if (mode === "host" && !hostModeWarned) {
+    hostModeWarned = true;
+    console.warn("host permission profile requires the control protocol (P0-2), falling back to whitelist");
+  }
+  return "whitelist";
+}
+
+/** 每次调用读一次 env（测试可在 beforeEach 直接改 process.env 生效）。
+ *  P0-1：opts.mode = "full" → bypassPermissions；whitelist/host → `--allowedTools`
+ *  （allowUserMcp 开启时把发现的用户 MCP server 前缀并入，已在名单内的不重复）；
+ *  `SLOCK_AGENT_DISALLOWED_TOOLS` 对所有档位追加 `--disallowedTools`。
+ *  零参调用保持 whitelist 语义（冻结 PTY 路径在用）。 */
+export function getClaudePermissionArgs(opts: { mode?: ClaudePermissionMode; cwd?: string } = {}): string[] {
+  const env = loadDaemonEnv();
+  const args: string[] = [];
+  if (opts.mode === "full") {
+    args.push(...FULL_PERMISSION_ARGS);
+  } else {
+    let list = env.agentAllowedTools;
+    if (env.allowUserMcp) {
+      const existing = new Set(list.split(/[\s,]+/).filter(Boolean));
+      const extra = discoverClaudeMcpServerNames(opts.cwd)
+        .map(mcpToolPrefix)
+        .filter((prefix) => !existing.has(prefix));
+      if (extra.length > 0) list = `${list},${extra.join(",")}`;
+    }
+    args.push(`--allowedTools=${list}`);
+  }
+  if (env.agentDisallowedTools) args.push(`--disallowedTools=${env.agentDisallowedTools}`);
+  return args;
 }
 
 /**

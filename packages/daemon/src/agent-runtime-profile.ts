@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
-import { type AgentRuntimeProfile, isBridgeRuntime, normalizeRuntimeId } from "@collabagent/shared";
+import {
+  type AgentRuntimeProfile,
+  type ClaudePermissionMode,
+  isBridgeRuntime,
+  normalizeRuntimeId,
+  parseClaudePermissionMode,
+} from "@collabagent/shared";
 import type { RuntimeManifestSnapshot } from "./agent-runtime-manifest.js";
+import { resolveClaudePermissionMode } from "./command-presets.js";
 import { DispatchError, type DispatchErrorCode } from "./errors.js";
 
 export interface RuntimeProfileIssue {
@@ -14,6 +21,12 @@ export interface AgentRegistrationInfo {
   model?: string;
   runtime?: string;
   entrypoint?: string;
+  /** P0-1：claude 权限档位（whitelist|full；host 由 resolveClaudePermissionMode 回落） */
+  permissionMode?: ClaudePermissionMode;
+  /** P0-3：claude 专属——用户指定的项目工作目录（未校验；有效性在 spawn 时 resolve） */
+  projectDir?: string;
+  /** P0-3：claude 专属——附加可读目录（--add-dir） */
+  addDirs?: string[];
   runtimeProfileError?: RuntimeProfileIssue | null;
 }
 
@@ -25,6 +38,11 @@ export interface ResolvedAgentRuntimeProfile {
   mcpToolAllowlist?: string[];
   /** WP2：manifest 条目的平台提示档位（缺省 neutral）——identity 不改（revision 已含） */
   promptProfile?: "neutral" | "agentic" | "none";
+  /** P0-1：claude 生效权限档位（仅 claude runtime 设置；host 已回落 whitelist） */
+  permissionMode?: "whitelist" | "full";
+  /** P0-3：claude 专属——请求的 projectDir/addDirs 原值（有效性 spawn 时 resolve） */
+  projectDir?: string;
+  addDirs?: string[];
   identity: string;
   manifestRevision?: string;
   error?: RuntimeProfileIssue;
@@ -72,11 +90,19 @@ export function parseAgentRuntimeProfile(value: unknown): AgentRuntimeProfile {
     runtime: typeof record.runtime === "string" ? record.runtime : undefined,
     model: typeof record.model === "string" ? record.model : undefined,
     entrypoint: typeof record.entrypoint === "string" ? record.entrypoint : undefined,
+    permissionMode: parseClaudePermissionMode(record.permissionMode),
+    projectDir: typeof record.projectDir === "string" ? record.projectDir : undefined,
+    addDirs: Array.isArray(record.addDirs)
+      ? record.addDirs.filter((x): x is string => typeof x === "string")
+      : undefined,
   };
 }
 
 export function resolveAgentRuntimeProfile(
-  info: Pick<AgentRegistrationInfo, "runtime" | "model" | "entrypoint" | "runtimeProfileError">,
+  info: Pick<
+    AgentRegistrationInfo,
+    "runtime" | "model" | "entrypoint" | "permissionMode" | "projectDir" | "addDirs" | "runtimeProfileError"
+  >,
   snapshot: RuntimeManifestSnapshot,
 ): ResolvedAgentRuntimeProfile {
   // WP6：入口即归一——langchain/langgraph 旧别名收敛为 "bridge"，不进入下游比较。
@@ -106,7 +132,27 @@ export function resolveAgentRuntimeProfile(
         "Runtime claude does not accept an entrypoint",
       );
     }
-    return { runtime, model: requestedModel, identity: identity(runtime, requestedModel) };
+    // P0-1：whitelist 档保持既有 identity 逐字节不变（不重建会话）；
+    // full 把 "perm:full" 并进 identity——argv 变化需要新的 warm process。
+    const permissionMode = resolveClaudePermissionMode(info.permissionMode);
+    // P0-3：projectDir/addDirs 是 argv 级参数——变化必须换 warm process。
+    // 无目录设置时 identity 与之前逐字节一致（不重建会话）。
+    const projectDir = clean(info.projectDir);
+    const addDirs = info.addDirs?.map((d) => d.trim()).filter(Boolean);
+    const identityParts: Array<string | undefined> = [runtime, requestedModel];
+    if (permissionMode === "full") identityParts.push("perm:full");
+    if (projectDir || addDirs?.length) {
+      identityParts.push(`proj:${projectDir ?? ""}`);
+      identityParts.push(`add:${[...(addDirs ?? [])].sort().join("|")}`);
+    }
+    return {
+      runtime,
+      model: requestedModel,
+      permissionMode,
+      projectDir,
+      ...(addDirs?.length ? { addDirs } : {}),
+      identity: identity(...identityParts),
+    };
   }
 
   if (!isBridgeRuntime(runtime)) {

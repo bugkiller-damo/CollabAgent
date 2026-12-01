@@ -363,4 +363,39 @@ describe("createClaudeRuntimeDriver", () => {
     const last = onEventP.mock.calls.at(-1)![0];
     expect(last).toMatchObject({ type: "turn.end", usage: { costUsd: 0.04 } });
   });
+
+  it("P0-1：permissionMode 透传——persistent 进 PersistentClaude opts，oneshot 作 claudePrint 尾参", async () => {
+    FakePersistentClaude.reset();
+    const driver = createClaudeRuntimeDriver();
+    driver.openSession(openOpts({ permissionMode: "full" }));
+    expect(FakePersistentClaude.instances).toHaveLength(1);
+    expect(FakePersistentClaude.instances[0]!.opts.permissionMode).toBe("full");
+
+    claudePrintMock.mockReset().mockImplementation(claudePrintImpl);
+    const session = driver.openSession(openOpts({ mode: "oneshot", permissionMode: "full", onEvent: vi.fn() }));
+    await session.send(req("hi"));
+    expect(claudePrintMock).toHaveBeenCalledTimes(1);
+    // 尾参序：(prompt, sessionId, promptFile, env, cwd, cb, model, permissionMode)
+    expect(claudePrintMock.mock.calls[0]![7]).toBe("full");
+  });
+
+  it("P0-3：mcpConfigFile/addDirs/effort 透传——persistent 进 opts，oneshot 作 claudePrint 尾参", async () => {
+    FakePersistentClaude.reset();
+    const driver = createClaudeRuntimeDriver();
+    driver.openSession(openOpts({ mcpConfigFile: "/mcp/a.json", addDirs: ["/d1"], effort: "xhigh" }));
+    const inst = FakePersistentClaude.instances[0]!;
+    expect(inst.opts.mcpConfigFile).toBe("/mcp/a.json");
+    expect(inst.opts.addDirs).toEqual(["/d1"]);
+    expect(inst.opts.effort).toBe("xhigh");
+
+    claudePrintMock.mockReset().mockImplementation(claudePrintImpl);
+    const session = driver.openSession(
+      openOpts({ mode: "oneshot", mcpConfigFile: "/mcp/a.json", addDirs: ["/d1"], effort: "max", onEvent: vi.fn() }),
+    );
+    await session.send(req("hi"));
+    // 尾参序续：…, permissionMode, mcpConfigFile, addDirs, effort
+    expect(claudePrintMock.mock.calls[0]![8]).toBe("/mcp/a.json");
+    expect(claudePrintMock.mock.calls[0]![9]).toEqual(["/d1"]);
+    expect(claudePrintMock.mock.calls[0]![10]).toBe("max");
+  });
 });

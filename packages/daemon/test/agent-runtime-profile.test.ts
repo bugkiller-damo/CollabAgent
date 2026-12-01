@@ -221,3 +221,65 @@ describe("parseAgentRuntimeProfile", () => {
     });
   });
 });
+
+describe("P0-1 permissionMode", () => {
+  it("whitelist/未设置 → identity 与基线逐字节一致，permissionMode=whitelist", () => {
+    const base = resolveAgentRuntimeProfile({}, manifest());
+    const wl = resolveAgentRuntimeProfile({ permissionMode: "whitelist" }, manifest());
+    expect(wl.identity).toBe(base.identity);
+    expect(wl.permissionMode).toBe("whitelist");
+  });
+
+  it("full → identity 变化（换新会话）且 permissionMode=full", () => {
+    const base = resolveAgentRuntimeProfile({}, manifest());
+    const full = resolveAgentRuntimeProfile({ permissionMode: "full" }, manifest());
+    expect(full.permissionMode).toBe("full");
+    expect(full.identity).not.toBe(base.identity);
+  });
+
+  it("host → 回落 whitelist（P0-2 未落地），identity 同基线", () => {
+    const host = resolveAgentRuntimeProfile({ permissionMode: "host" }, manifest());
+    expect(host.permissionMode).toBe("whitelist");
+    expect(host.identity).toBe(resolveAgentRuntimeProfile({}, manifest()).identity);
+  });
+
+  it("env 默认档 SLOCK_CLAUDE_PERMISSION_PROFILE=full 在未显式请求时生效", () => {
+    process.env.SLOCK_CLAUDE_PERMISSION_PROFILE = "full";
+    try {
+      expect(resolveAgentRuntimeProfile({}, manifest()).permissionMode).toBe("full");
+      // 显式 whitelist 请求压过 env 默认
+      expect(resolveAgentRuntimeProfile({ permissionMode: "whitelist" }, manifest()).permissionMode).toBe("whitelist");
+    } finally {
+      delete process.env.SLOCK_CLAUDE_PERMISSION_PROFILE;
+    }
+  });
+
+  it("bridge runtime 忽略 permissionMode（不携带字段）", () => {
+    const p = resolveAgentRuntimeProfile(
+      { runtime: "bridge", entrypoint: "ep-1", permissionMode: "full" },
+      manifest(entry()),
+    );
+    expect(p.permissionMode).toBeUndefined();
+  });
+
+  it("parseAgentRuntimeProfile 解析合法档位、丢弃非法值", () => {
+    expect(parseAgentRuntimeProfile({ permissionMode: "full" }).permissionMode).toBe("full");
+    expect(parseAgentRuntimeProfile({ permissionMode: "host" }).permissionMode).toBe("host");
+    expect(parseAgentRuntimeProfile({ permissionMode: "bogus" }).permissionMode).toBeUndefined();
+    expect(parseAgentRuntimeProfile({ permissionMode: 1 }).permissionMode).toBeUndefined();
+  });
+});
+
+describe("P0-3：projectDir/addDirs 进 identity", () => {
+  it("无目录时 identity 与旧值一致；设目录后 identity 变化且字段透出", () => {
+    const base = resolveAgentRuntimeProfile({ runtime: "claude", model: "sonnet" }, manifest());
+    const withDir = resolveAgentRuntimeProfile(
+      { runtime: "claude", model: "sonnet", projectDir: "D:/x", addDirs: ["D:/y"] },
+      manifest(),
+    );
+    expect(withDir.identity).not.toBe(base.identity);
+    expect(withDir.projectDir).toBe("D:/x");
+    expect(withDir.addDirs).toEqual(["D:/y"]);
+    expect(base.projectDir).toBeUndefined();
+  });
+});

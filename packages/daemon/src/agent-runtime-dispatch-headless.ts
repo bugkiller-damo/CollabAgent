@@ -1,5 +1,6 @@
-import { writeMcpConfig } from "./agent-mcp-config.js";
+import { cleanupLegacyWorkspaceClaudeFiles, writeAgentMcpConfigFile } from "./agent-mcp-config.js";
 import type { ProgressTurn } from "./agent-progress.js";
+import { resolveAgentProjectDirs } from "./agent-project-dir.js";
 import type { IWorkerCrashGuard } from "./agent-runtime-crash-guard.js";
 import type { ICredentialsClient } from "./agent-runtime-credentials.js";
 import { abortTurnGuards, armTurnGuard, type TurnGuard } from "./agent-runtime-dispatch-stream.js";
@@ -296,6 +297,10 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
     // Phase 2：bridge initialize 载荷素材（claude 路径恒 undefined）
     let platformPrompt: string | undefined;
     let mcpDescriptor: import("./agent-runtime-driver.js").AgentRuntimeOpenOptions["mcp"];
+    // P0-3：claude 专属——cwd/addDirs/--mcp-config（bridge 恒 undefined）
+    let spawnCwd: string | undefined;
+    let spawnAddDirs: string[] | undefined;
+    let mcpConfigFile: string | undefined;
     if (needsSpawn || tokenExpiringSoon) {
       // 见 PTY 分支的注释：服务端不认账号级 apiKey 之外的凭证要走 scoped
       // runtime token（幂等 upsert，覆盖上一条也无妨）。
@@ -354,17 +359,40 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
             );
           }
         } else {
+          // P0-3/G5：先清专属工作区里 PTY/旧 headless 时代 writeMcpConfig 注入的
+          // 文件（CLAUDE.md/.mcp.json/.claude/settings.local.json——headless 现在
+          // 经旗标注入，这些只会带来陈旧冲突）。只对专属工作区跑——projectDir/
+          // addDirs 是用户的项目目录，绝不写/删。
+          cleanupLegacyWorkspaceClaudeFiles(ws);
+          // P0-3：projectDir/addDirs 解析——无效回落专属工作区（产品语义）
+          const dirs = resolveAgentProjectDirs(agentName, {
+            projectDir: runtimeProfile.projectDir,
+            addDirs: runtimeProfile.addDirs,
+          });
+          for (const w of dirs.warnings) console.warn(`[Daemon] ${w}`);
+          spawnCwd = dirs.cwd ?? ws;
+          // projectDir 生效时把专属工作区并进 --add-dir：MEMORY.md/deliverables/
+          // token 文件都在那里，agent 需要继续能读写它们。
+          spawnAddDirs = (dirs.cwd ? [ws] : []).concat(dirs.addDirs);
           // A3 起系统提示去频道化（不再有 channelName 参数）：频道/角色事实走
           // 回合消息尾的 buildRoleContextLine，避免 spawn 首频道语境漂移（§8.5）。
-          promptFile = writeSystemPromptFile(agentName, true, info, dispatchContext);
-          // MCP 工具接入（与 PTY 路径对齐，见 agent-runtime-spawn.ts）：headless
-          // 路径此前漏写 .mcp.json——agent 没有 send_message MCP 工具，只能靠记住
-          // `slock` CLI 命令回复；弱模型在受挫回合里会忘（2026-08-18 真机：天气
-          // 查到了但纯文本作答结束回合，频道永远收不到）。失败不阻塞：CLI 兜底仍在。
+          promptFile = writeSystemPromptFile(agentName, true, info, dispatchContext, {
+            projectDir: dirs.cwd,
+            workspacePath: ws,
+          });
+          // P0-3：MCP 配置经 --mcp-config 注入（写 .slock/mcp/<agent>.json），
+          // 不再污染 spawn cwd（2.1.274 probe F：source=dynamic 免信任连接）。
+          // 失败不阻塞：CLI 兜底仍在（同原 .mcp.json 路径的语义）。
           try {
             const mcpBundlePath = await bundleSlockMcpServer();
             if (mcpBundlePath) {
-              writeMcpConfig(ws, agentId, env.SLOCK_AGENT_TOKEN_FILE ?? "", env.SLOCK_SERVER_URL ?? "", mcpBundlePath);
+              mcpConfigFile = writeAgentMcpConfigFile(
+                agentName,
+                agentId,
+                env.SLOCK_AGENT_TOKEN_FILE ?? "",
+                env.SLOCK_SERVER_URL ?? "",
+                mcpBundlePath,
+              );
             }
           } catch (err) {
             console.warn(
@@ -401,7 +429,8 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
           runtimeDriver.openSession({
             agentName,
             mode: "persistent",
-            cwd: workspace!,
+            // P0-3：resolved projectDir 优先；无效/未设回落专属工作区
+            cwd: spawnCwd ?? workspace!,
             systemPromptFile: promptFile!,
             env: env!,
             label: "@" + agentName,
@@ -409,6 +438,12 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
             // bridge=manifest 校验后的 fixed/allowlist 值）。
             model: runtimeProfile.model,
             entrypoint: runtimeProfile.entrypoint,
+            // P0-1：claude 生效权限档位（bridge driver 忽略）
+            permissionMode: runtimeProfile.permissionMode,
+            // P0-3：claude 目录/MCP/effort 注入（bridge driver 忽略）
+            addDirs: spawnAddDirs,
+            mcpConfigFile,
+            effort: envCfg.agentEffort,
             // Phase 2：bridge initialize 载荷（claude driver 忽略）
             agent: isBridge
               ? { id: agentId, name: agentName, displayName: info.displayName, description: info.description }
@@ -607,12 +642,17 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
       const session = runtimeDriver.openSession({
         agentName,
         mode: "oneshot",
-        cwd: workspace!,
+        cwd: spawnCwd ?? workspace!,
         systemPromptFile: promptFile!,
         env: env!,
         label: "@" + agentName,
         model: runtimeProfile.model,
         entrypoint: runtimeProfile.entrypoint,
+        permissionMode: runtimeProfile.permissionMode,
+        // P0-3：与 persistent 同套注入
+        addDirs: spawnAddDirs,
+        mcpConfigFile,
+        effort: envCfg.agentEffort,
         resumeSessionRef: sid,
         onEvent: (ev) => handleStreamEvent(agentName, ev),
       });

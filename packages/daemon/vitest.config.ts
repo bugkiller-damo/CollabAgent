@@ -13,5 +13,8 @@ export default defineConfig({
     // （这个项目一贯的取舍，见 docs/2026-07-16/11-daemon-test-coverage-plan.md
     // 执行记录里"先保证正确性，测试跑得慢一点可以接受"）。
     fileParallelism: false,
+    // P0-1：CLAUDE_CONFIG_DIR / SLOCK_STATE_DIR 指向每轮临时目录——用户 MCP
+    // 发现与学习缓存不读真实 ~/.claude.json 与 repo .slock（见 test/setup-env.ts）。
+    setupFiles: ["./test/setup-env.ts"],
   },
 });

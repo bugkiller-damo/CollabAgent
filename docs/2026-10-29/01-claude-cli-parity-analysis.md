@@ -1,0 +1,394 @@
+# Daemon ↔ Claude CLI 能力对齐（parity）分析
+
+> 日期：2026-10-29 · 依据：`docs/2026-10-29/_claude-cli-raw-findings.md`（原始取证，含 `claude --help` 2.1.274 全文）
+> 范围：`packages/daemon`（headless 默认路径为主，one-shot 与冻结 PTY 作对照）
+> 引用约定：无包名前缀的路径相对 `packages/daemon/src/`；`docs/…` 相对仓库根。
+> 目标：**让 daemon 拉起的 agent 达到与直接运行 `claude` CLI 相同的效果**。
+> 前提声明：现状是**有意拿 parity 换安全**（O12 工具白名单、A2/P0.4 env 白名单）。
+> 「不受限」的准确含义 = agent 以**机主全部权限**运行、由频道成员的 Slock 消息驱动——
+> 即「频道里的任何文本 → 机主机上任意代码执行」（prompt injection 直达 shell）。
+> 因此本文的推荐不是翻转默认值，而是**机主可选的 per-agent parity profile**（见 §4/§5）。
+>
+> **2026-11-04：P0-1 已落地，见 §4 P0-1 与 §7**（whitelist 自动放行用户 MCP/Skill、
+> `full` 档 bypassPermissions、server PATCH/审计、web 「权限档位」行）。
+>
+> **2026-11-04：G5/G7 快修 + P0-3 已落地，见 §4 P0-3 与 §7**（`--mcp-config`/`--add-dir`/
+> `--effort` 旗标注入、遗留工作区清理、per-agent projectDir/addDirs + server/web 闭环）。
+
+## 0. 结论摘要（TL;DR）
+
+daemon 已经在「进程形态」上对齐了 CLI：常驻进程、stream-json I/O、`--resume` 温启动、
+append（非替换）系统提示、MCP 回话通道、Task/WebFetch/WebSearch 工具放开。
+**但与「直接在终端跑 claude」仍有四层真实差距**：① 工具面被 `--allowedTools`
+收敛成白名单，白名单外（含用户自己的 MCP server、Skill、AskUserQuestion、后台
+shell 工具）一律 permission_denied；② stdin/stdout 只用了一半的 stream-json
+协议——无 control_request（不能打断、不能应答权限/提问）、输入帧纯文本（无图片）；
+③ env 白名单剥掉了 provider 凭据与配置，agent 只能骑机主的 OAuth，无法独立配
+API key / Bedrock / Vertex / relay；④ cwd 是 `.slock/workspaces/<agent>` 隔离
+工作区，项目 CLAUDE.md/.claude/git 上下文全部缺席，且 daemon 往 cwd 里写
+`.mcp.json`/`settings.local.json` 的注入方式挡住了「把 cwd 指向真实项目」这条路。
+
+| 维度 | 评级 | 一句话 |
+|---|---|---|
+| 常驻会话 / 续接 | ✅ | 常驻进程 + `--resume` + 失败兜底已完整（persistent-claude.ts:166-181,254-256） |
+| 工具权限 | ⚠️ | P0-1：full 档可全放开；whitelist 档补 Skill/TaskOutput/TaskStop/WaitForMcpServers + 用户 MCP 自动放行（config.ts:33-48） |
+| 用户 MCP servers | ⚠️ | `~/.claude.json` 用户/项目级自动放行；plugin server 从 init 学习、下次 spawn 起放行；前缀归一规则为推断（claude-user-mcp.ts） |
+| Skills / 插件 | ⚠️ | `Skill` 工具已放行（2.1.274 实名为 Skill）；`--plugin-dir` 未用 |
+| 交互工具（AskUserQuestion/Plan） | ❌ | 不在白名单 + 无 control 应答通道；plan 模式不可达 |
+| 打断（interrupt） | ❌ | `cancelTurn` 对 claude 是 no-op（agent-runtime.ts:869-872）；唯一手段是 kill |
+| 多模态输入 | ❌ | stdin content 是 string（persistent-claude.ts:405）；附件只进文本摘要 |
+| 工作目录 / 项目上下文 | ✅（opt-in） | P0-3：per-agent projectDir + addDirs（owner 配置），cwd=项目、读项目 CLAUDE.md；默认仍专属工作区；冻结 PTY 不支持 |
+| 鉴权 / provider | ⚠️ | 只能骑机主 OAuth；`ANTHROPIC_*`/`AWS_*` 被剥且 `SLOCK_ENV_EXTRA` 拒 `*_KEY`（agent-env-whitelist.ts:83-84） |
+| effort / 模型 | ⚠️ | effort 每 spawn 经 `--effort` 生效（5 值，默认 medium）；模型 fallback/`[1m]` 别名未做 |
+| 长任务 | ⚠️ | 300s 沉默看门狗；官方版有 `tool_progress` 心跳续命，relay 不发（report:713） |
+| 后台任务 | ❌ | `run_in_background` 可发但无跟踪；空闲回收连后台任务一起杀 |
+| slash 命令 / compact | ❌ | daemon 从不发 `/` 输入；`compact_boundary` 不呈现 |
+| 观察性 | ⚠️ | 帧化已通；init 元数据/permission_denials/subagent/hook 事件全丢 |
+| 子代理（Task） | ⚠️ | Task 已放行可用；子代理内部流被 `--forward-subagent-text` 未启用挡住 |
+
+## 1. 现状：接入链路全景
+
+三条 spawn 路径：**headless persistent（默认）** → `drivers/persistent-claude.ts`；
+**one-shot**（`SLOCK_ONESHOT_CLAUDE=1`）→ `claude-print.ts`；**PTY**（❄️冻结，
+`SLOCK_USE_PTY=1`）→ `agent-runtime-spawn.ts` + `agent-manager.ts`（node-pty 键盘模拟）。
+
+headless 完整 argv（`persistent-claude.ts:141-184`）：
+
+```
+claude --input-format stream-json --output-format stream-json --verbose
+       --allowedTools=<config.ts:27 集合 或 SLOCK_AGENT_ALLOWED_TOOLS>
+       [--model <runtime_profile.model，正则 ^[a-z0-9._-]+$/i>]
+       [--resume <daemon-agent-sessions.json 里的 sessionId>]
+       [--append-system-prompt-file .slock/sysprompt-<agent>.md]
+```
+
+- **cwd** = `.slock/workspaces/<safe-agent-name>/`（`agent-startup.ts:91-93`；`slockDir()` = `process.cwd()/.slock` 或 `SLOCK_STATE_DIR`，`private-dir.ts:11-14`）。
+- **env** = `applyAgentEnv({SLOCK_AGENT_ID,SLOCK_AGENT_TOKEN_FILE,SLOCK_SERVER_URL})`（`agent-runtime-dispatch-headless.ts:312-316` + `persistent-claude.ts:185`）——默认白名单，见 G3。
+- **stdin 帧** = `{"type":"user","message":{"role":"user","content":"<纯文本>"}}`（`persistent-claude.ts:405`）。
+- **binary 解析**：`resolveClaudeBinary()`（`command-resolver.ts:120-136`）→ `probe.ts:6-34`（Windows 固定路径 + where/which）→ `.cmd` shim 解包出真 `.exe`（`command-resolver.ts:94-113`）；Windows 下裸名/`.cmd` 走 `shell:true` + 简易引号（`persistent-claude.ts:13-17,189-201`）。
+
+**one-shot**（`SLOCK_ONESHOT_CLAUDE=1`，`claude-print.ts:25-69`）：`--print --output-format stream-json --verbose --allowedTools=… [--resume] [--model] [--append-system-prompt-file]`；prompt 经 stdin 传入（`:121-126`）；**120s 硬 kill**（`:73-77`）；每回合新进程，`--resume` 数据源是 `threadSessions`/`agentSessions`（`agent-runtime-dispatch-headless.ts:600-616`）。
+
+**PTY**（❄️冻结，`SLOCK_USE_PTY=1`）：`node-pty spawn(resolvedClaudePath, [--allowedTools, --model?, --resume?], {cwd:workspace, env:buildPtyEnv(whitelist), name:"xterm-256color"})`（`agent-manager.ts:48-54`；`agent-runtime-spawn.ts:221-227,98-108`）；无 `--append-system-prompt-file`——系统提示写 `workspace/CLAUDE.md` + bootstrap 文本键盘注入（`agent-runtime-spawn.ts:384-415`）；回合边界靠 `❯` 提示符启发式（`agent-runtime-spawn.ts:286-321`）。
+
+**回合内 daemon 注入的三层 prompt**（headless，spawn/回合两个粒度）：
+① 系统提示文件 `.slock/sysprompt-<agent>.md`（`agent-startup.ts:75-88` → `--append-system-prompt-file`，spawn 时读一次）；
+② 每回合 `<slock-reminder>` 尾 + `【本回合语境】` 行（`agent-runtime-dispatch.ts:626-631`；`agent-startup.ts:58-67`）；
+③ 线程/频道历史信封（`agent-context-builder.ts`：线程 40 条/8k，顶层 8 条/2k）。
+另有「MCP 配置 + token 文件 + 系统提示」**仅 spawn 时**写入（`agent-runtime-dispatch-headless.ts:285-374`）；token 24h TTL <1h 余量重 mint 覆写（`:160-166,290-292`）。
+
+```
+Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/死信，agent-dispatch-queue.ts）
+  → dispatchHeadlessTurn（mint token→workspace→sysprompt→.mcp.json，仅 spawn 时）
+  → PersistentClaude.stdin（user 帧，回合级 Promise）
+  → claude 进程 stdout stream-json（行 parse → 收窄 4 型 → 沉默计时重置）
+  → normalizer（claude-runtime.ts:43-117 → session/text/thinking/tool.start/tool.end/turn.end）
+  → streamEventToFrames → 观察帧总线 → terminal:obs-frame / 频道进度条 / 成本差值落库
+  → result 事件 = 回合边界 → idle / 回复守卫（代发 or 追问）
+```
+
+## 2. 已经做对的（与 CLI 等价的部分）
+
+- **常驻温热进程**：`--input-format/--output-format stream-json`，回合串行、`result` 事件作精确回合边界，避免每条消息冷启动（`persistent-claude.ts:69-70,524-535`）。
+- **`--resume` 温启动 + 失败兜底链**：宽限期（3s）早退 / 首事件 error → 清 id、回合回队、全新会话续送（`persistent-claude.ts:254-256,319-337,483-497`）；session_id 从 `system` 事件学回并持久化（`agent-runtime-dispatch-stream.ts:251-268`）。A0.2 真机验证 stream-json+resume+append 三件套并存可行。
+- **系统提示 append 而非替换**：`--append-system-prompt-file`（`persistent-claude.ts:182-184`）——Claude Code 默认工程师提示原样保留，daemon 段是增量（这是与 CLI 同构的关键决定）。
+- **MCP 回话通道**：`.mcp.json` 注入 slock MCP server（17 工具）+ `enableAllProjectMcpServers` 免信任弹窗（`agent-mcp-config.ts:34-60`）；token 走文件而非 env 明文。
+- **主要工程工具已放行**：Bash/Task/WebFetch/WebSearch/NotebookEdit 在白名单内（`config.ts:27-28`，A7.4）。
+- **用户 `~/.claude` 可见**：HOME/USERPROFILE/APPDATA 透传（`agent-env-whitelist.ts:25-53`）→ 用户 settings/CLAUDE.md/hooks/agents/skills/plugins/凭据全部加载（这是「继承」也是 G3/G4 的缠绕点）。
+- **沉默超时设计正确**：按「无流事件」而非绝对时长判死，任意 JSON 行（含 `tool_progress` 心跳）续命（`persistent-claude.ts:429-455,470-477`，A7.6 实测）。
+- **成本差值记账**：`total_cost_usd` 会话累计 → 本回合增量（`claude-runtime.ts:21-26`）；熔断三门。
+- **崩溃/竞态硬化**：`procGen` 代次守卫（P0.1）、crash-loop 熔断（`agent-runtime-crash-guard.ts`）、单飞会话创建（`agent-runtime-dispatch-headless.ts:131-158`）。
+
+## 3. 差距清单（现象 → 根因 → 对 parity 的影响）
+
+> G 编号与 §4 的 P 编号一一对应修复对象。
+
+### G1 · 工具白名单 = 权限闸门，「继承 ~/.claude」对工具是半张皮
+
+- **现象/根因**：`--allowedTools=<15 项>`（`config.ts:27-28`；`command-presets.ts:23-25` 每 spawn 求值）。无 `--permission-mode`/host 应答 ⇒ 白名单外工具在 headless **约 8.7s 内返回 `system/permission_denied` + `is_error` tool_result**，回合不挂（report §A0.5，`docs/2026-09-19/02-daemon-completion-report.md:457`）。
+- **不显眼的后果**：
+  - (a) 用户 `~/.claude` 里的其它 MCP server **会被加载，但 `mcp__<name>__*` 全被拒**——白名单只有 `mcp__slock` 一条通配。用户装的 github/figma/postgres MCP 对 agent 形同虚设。
+  - (b) Skills/plugins 文件可见；`Skill` 工具名 2.1.274 实机确认存在（init.tools，probe A），P0-1 已放行。
+  - (c) **2.1.274 实名更正**（probe A init.tools 25 项实测）：`Task, Bash, CronCreate, CronDelete, CronList, DesignSync, Edit, EnterWorktree, ExitWorktree, Glob, Grep, ListAgents, NotebookEdit, Read, ReportFindings, ScheduleWakeup, SendMessage, Skill, TaskOutput, TaskStop, WaitForMcpServers, WebFetch, WebSearch, Workflow, Write`——**没有 `BashOutput`/`KillShell`**（后台 shell 工具实名为 `TaskOutput`/`TaskStop`，P0-1 已放行）；`LS`/`MultiEdit`/`TodoWrite`/`NotebookRead` 也不在 2.1.274 init.tools（白名单里保留它们只为兼容旧版 CLI）。`AskUserQuestion`/`ExitPlanMode` 确实不在 init.tools（交互通道仍缺，见 G9 条）。
+  - (d) **`--disallowedTools` 与「不在白名单」机制不同**（probe D vs B 实测）：disallowed 把工具**从 init.tools 整个移除**，调用返回 `<tool_use_error>No such tool available: Write. Write is disabled for this session, in subagents as well as here.</tool_use_error>`，`result.permission_denials` 为空；而「不在 allowedTools」的工具仍在列表里、走 permission_denied + `permission_denials` 记录。
+- **影响**：用户在 CLI 里「装了就能用」的一切扩展，agent 里全部失效。（P0-1 后：用户/项目级 MCP + plugin server + Skill/后台工具已放行；AskUserQuestion/Plan/打断仍缺。）
+
+### G2 · 无 control 协议：不能打断、不能应答权限/提问、不能运行时改配置
+
+- **根因**：`control_request`/`control_response`/`can_use_tool` 全仓零命中（grep 全 src+test+docs）。`PersistentClaude` 只写 user 帧、只认 stdout 事件。
+- **后果**：`cancelTurn` 对 claude 恒 `"idle"`（driver 未实现，`agent-runtime.ts:859-872`）——**用户点停止 = `proc.kill()` 杀整个进程**（`persistent-claude.ts:542-555`），回合与上下文（进程内）一起丢；`--permission-prompts host`（help 默认值）意味着 CLI 期望宿主应答 `can_use_tool`，daemon 不应答 → 退回 deny；`set_model`/`set_permission_mode` 等运行时 control 请求无从谈起。
+- **影响**：CLI 的「Esc 打断当前回合但会话还在」在 daemon 里不存在；bridge runtime 已建的 interrupt/resume 审批流（`agent-runtime-interrupt-store.ts`、`handlers/index.ts:67-80`）对 claude 不可用。
+
+### G3 · env 白名单剥掉 provider 凭据与配置 ⇒ 只能骑机主 OAuth，无法独立 provider
+
+- **根因**：默认 whitelist（`agent-env-whitelist.ts:99-144`）。被剥：`ANTHROPIC_API_KEY` 及全部 `ANTHROPIC_*`、`CLAUDE_CODE_*`、`AWS_*`/Bedrock、`GOOGLE_*`/Vertex、`GIT_*`/`SSH_*`（SSH_AUTH_SOCK/GIT_SSH_COMMAND）、`NODE_OPTIONS`/`NODE_EXTRA_CA_CERTS`/`NPM_*`、`SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`、`PSModulePath`、`EDITOR`、`DOCKER_*`、`KUBECONFIG`。
+- **加重**：`SLOCK_ENV_EXTRA` 拒绝 `SLOCK_*` 开头与 `*_KEY`/`_TOKEN`/`_SECRET` 结尾（`agent-env-whitelist.ts:83-84`）——`ANTHROPIC_API_KEY` **无法**经该通道补回；唯一全继承口是排障开关 `SLOCK_ENV_INHERIT=1`（`:162-177`）。
+- **推论（标注为推断）**：provider 配置仍有一条活路——用户 `~/.claude/settings.json` 里的 `env` 段随 user settings 继承（relay 本机实测即用此类配置，report §12 注记）。**一旦未来用 `--setting-sources` 做隔离（P0-3 方向），这条 relay 活路会被同时切断**——隔离方案必须同步提供 env 注入通道。
+- **影响**：无法给 daemon 单独配 API key/Bedrock/Vertex/relay base url；git-over-ssh、企业 CA、Docker/K8s 等日常工具链在 agent 的 Bash 里退化。
+
+### G4 · cwd 是隔离工作区：项目上下文全缺，且注入方式挡住了「指向真实项目」—— ✅ P0-3 已解（opt-in，2026-11-04）
+
+- **更正（probe G/G2，2.1.274）**：allowed `Write`/`Edit` **不受** working-dir 限制——G2 无 `--add-dir` 时往 cwd 外 Write 仍成功；受 working-dir 限制的是**读侧**工具（Glob/Read 越界 → `permission_denied`，`decision_reason_type:"workingDir"`）。所以真实的 cwd 差距是**读上下文 + 项目 CLAUDE.md/.claude 不加载**，`--add-dir` 修的是读侧视野。
+- **根因**（原判保留）：cwd 恒为 `.slock/workspaces/<agent>/`（`agent-startup.ts:91-93`）；无 `--add-dir` ⇒ 项目的 `CLAUDE.md`、`.claude/`（settings/commands/agents）、git 状态、源码树全部不进视野。
+- **缠绕点**（已解）：daemon 曾往 cwd 写 `.mcp.json` + `.claude/settings.local.json`（`agent-mcp-config.ts:47-70`）注入 MCP/effort——P0-3 起 headless 改经 `--mcp-config`/`--effort` 旗标注入（`agent-runtime-dispatch-headless.ts:385-402`），cwd 里不再落 daemon 配置文件，「cwd 指向用户项目」不再污染仓库。
+- **影响**：「频道 agent = 本机 claude」最实质的差距——现在 owner 可把 `projectDir` 指到真实项目（opt-in；未设 = 原沙盒语义不变）。
+
+### G5 · 工作区 CLAUDE.md 陈旧冲突—— ✅ 已解（2026-11-04）
+
+- **已解**：headless spawn 时把专属工作区 `CLAUDE.md` 改名为 `CLAUDE.md.pty-legacy`（冲突时 `.<Date.now()>` 时间戳后缀），不删内容——见 `cleanupLegacyWorkspaceClaudeFiles`（`agent-mcp-config.ts:117-194`，清理只对专属工作区跑，绝不碰 projectDir/addDirs）。`.pty-legacy` 非 `.md` 后缀，不会出现在工作区 web 文件列表（`isAllowedWorkspaceRel` 只放 `MEMORY.md`/`deliverables/**`）。
+- **根因**（原判保留）：只有冻结 PTY 路径写 `workspace/CLAUDE.md`（`agent-runtime-spawn.ts:393`）；headless **从不写/刷新**。PTY 时代遗留的 CLAUDE.md 会被每个会话自动加载，与 `--append-system-prompt-file` 的实际内容冲突（report A0.4④，`docs/2026-09-19/02-daemon-completion-report.md:464`）。
+- **残留说明**：冻结 PTY spawn 仍会经 `writeMcpConfig` 重建 CLAUDE.md/.mcp.json（无害，且 PTY 本就冻结）。
+
+### G6 · 输入纯文本：图片/文件永远不会以真实形态到达模型
+
+- **根因**：stdin 帧 `content` 是 **string** 而非 block 数组（`persistent-claude.ts:405`）；频道附件只被折成 `[附件 i] name（mime，size）：url` 文本摘要拼进 prompt（`handlers/deliver.ts:20-28,75-76`）；结构化 `SarpTurnMessage.attachments` 虽随队列透传，**claude driver 只用 `request.prompt`**（`agent-runtime-driver.ts:38-42`；`claude-runtime.ts:190-191` `innerSend(request.prompt)`）。
+- **影响**：CLI 里拖图即视觉输入；daemon 里用户发截图，模型只看到一行文件描述，要看内容得自己 `slock attachment view` 下载后再 Read——多模态名存实亡。
+
+### G7 · effort / 模型通道残缺且有一处潜在 bug——effort 半 ✅（2026-11-04）
+
+- **effort（已解）**：write-once bug 已修——headless **每 spawn 传 `--effort`**（`persistent-claude.ts:198` / `claude-print.ts:59`，persistent 与 one-shot 同路），不再写 `settings.local.json`；`SLOCK_AGENT_EFFORT` 支持 `low|medium|high|xhigh|max` 全五值（`config.ts:25-26,174-179`），默认仍 `medium`（与用户确认保持）；旧 `effortLevel` 键由遗留清理摘除（agent-mcp-config.ts:168-172）。
+- **模型（未做）**：`--model` 已接线；校验正则 `^[a-z0-9._-]+$/i` 仍拒 `sonnet[1m]` 类括号别名（2.1.274 接受与否**待实机验证**）；无 `--fallback-model`——见 §4 P1-6。
+
+### G8 · 长任务边界：沉默看门狗 + one-shot 120s + 启动 15s
+
+- **根因**：300s 无任何合法 JSON 行 → kill（`config.ts:45`；`persistent-claude.ts:429-455`）。官方 2.1.274 长 Bash 约 30s 一次 `tool_progress` 心跳续命（report A7.6）；**relay 后端不发心跳**（report:713 实测 95s STUCK）→ 单条静默 >300s 的命令在 relay 下必死。one-shot 是绝对 120s kill（`claude-print.ts:73-77`）；spawn 启动保护硬编码 15s（`agent-runtime-dispatch-headless.ts:262-267`，report §8.9i 建议入 config 未落地）。
+- **影响**：`ping -t`、长跑编译、`sleep` 轮询脚本在无心跳后端会被误杀；agent 被杀过一次会在 MEMORY.md 学到「别做大任务」（report §8.13 #8）。
+
+### G9 · 后台任务无生命周期跟踪
+
+- **根因**：Bash 不限参数 ⇒ `run_in_background` 可用；但任务活在 claude 进程内，daemon 不跟踪。空闲回收只看回合活动（`idle-reclaimer.ts:93-131`）→ **30min 无消息连后台任务一起 kill**。`result` 之后到达的事件（后台任务完成通知等）没有 activeTurn：已知类型仍会进 normalizer/观察流（`persistent-claude.ts:476-523` 不判 busy 也派发 `onStreamEvent`），但仅被记录，不会唤醒回合或通知频道。
+- **影响**：CLI 里后台任务的输出回流/再提醒在 daemon 里不存在；后台任务随时可能被回收静默杀掉。（实名更正：2.1.274 后台管理工具是 `TaskOutput`/`TaskStop`，非 `BashOutput`/`KillShell`，P0-1 已放行——G1(c)。）
+
+### G10 · slash 命令 / compact 无入口
+
+- **根因**：daemon 从不发 `/` 前缀输入；stream-json user 文本是否会被 CLI 当命令执行 **待实机验证**。auto-compact 由 CLI 内部管理，若出现 `compact_boundary`（`system` subtype）会落到 `session` 事件但非 init 不产生观察帧（`claude-runtime.ts:48-56`；`agent-observation.ts:71-75`）。
+- **影响**：用户无法对 agent 执行 `/compact` `/clear` /自定义命令；上下文耗尽只能等 auto-compact 或 error 终态。
+
+### G11 · 观察性：最有诊断价值的元数据全丢
+
+- **根因**：联合只建模 4 型且字段面窄（`claude-stream.ts:12-54`）：`system` init 里的 **tools 列表 / mcp_servers（含连接状态）/ slash_commands / permissionMode / apiKeySource** 全丢（`claude-runtime.ts:48-56` 只取 subtype/session_id/model）——这恰是「parity 自检」最想要的数据（probe A 实测 init 有 **25 个顶层键**：含 `skills`/`plugins`/`agents`/`capabilities`/`memory_paths`/`apiKeySource` 等）；result 的 `permission_denials` **2.1.274 实测存在**（probe B，结构 `{tool_name, tool_use_id, tool_input}[]`，result subtype 仍 `success`）；**用户 hook 在 daemon 会话实测生效**（probe B：GateGuard hook 拦下 Write/Bash——继承 hook 是真实的、非装饰）；`system/thinking_tokens` 事件密集且重置沉默看门狗（P1-7 注意：长 thinking 不再被误杀，但「无事件=卡死」判据被稀释）；`tool_progress`/`rate_limit`/`compact_boundary` 落未知联合；`--forward-subagent-text` 未用 ⇒ Task 子代理内部不可见；`--include-hook-events` 未用 ⇒ 用户 hook（如 GateGuard）拦截不可见；headless transcript 不落 `terminal-log`（仅 PTY exit 写，`agent-runtime-exit.ts:130-134`）——回放只剩 500 帧内存 buffer（`agent-observation.ts:165,175-183`）。
+- **影响**：用户/运维看不到「工具为什么被拒、子代理在干嘛、hook 拦了什么」，parity 差距本身不可观测。
+
+### G12 · 协议健壮性：两处未文档化依赖 + Windows 引号脆弱点
+
+- **`--input-format/--output-format` help 标注「only works with --print」，但 persistent 路径不传 `-p`**——今天 2.1.274 实测工作（整个 daemon 靠它跑），属未文档化行为；未来版本若强制校验即全断。（官方 Agent SDK 拉起 CLI 时是否带 `-p`：**待核实 SDK 源码**，见 §4 P2-10。）
+- **`--append-system-prompt-file` 不在 help 里**（help 只有 `--append-system-prompt`）——同样未文档化。
+- **Windows `shell:true` 简易引号**（`persistent-claude.ts:13-17` `q()` 只补空格引号）：将来任何 JSON 值参数（`--settings`/`--mcp-config`/`--agents` 内联 JSON）经 cmd.exe 必坏 → 必须走解析后的 `.exe`（`shell:false`）或文件参数。**P0-3 已避开该风险**：MCP 注入走**文件参数** `--mcp-config=<file>`（不落内联 JSON），且 variadic 旗标统一 `=` 形式（`--mcp-config=`、`--add-dir=`，每个目录一个旗标，防止吞后续参数）。
+
+## 4. 优化方案（按优先级）
+
+> 原则：**默认白名单不变**；新增 per-agent `permissionProfile`（机主可控）承载 parity；
+> 每项给 目标 / 改法 / 风险 / 验证方式。标注「待实机验证」处必须先做 §6 探针。
+
+| 方案 | 修的差距 | 主要触及文件 |
+|---|---|---|
+| P0-1 权限档位 | G1、G2(半) | `agent-runtime-profile.ts`、`config.ts`、`command-presets.ts`、三处 spawn |
+| P0-2 control 协议 | G2、G1(host 档)、部分 G9 | `persistent-claude.ts`、`agent-runtime-driver.ts`、`claude-runtime.ts`、interrupt store/handlers |
+| P0-3 注入解耦+真项目 cwd | G4、G5、G7(写一次 bug) | `agent-mcp-config.ts`、`agent-runtime-dispatch-headless.ts`、`agent-startup.ts` |
+| P0-4 provider env | G3 | `agent-env-whitelist.ts`、`runtime-secret-store.ts`、`daemon-core.ts` |
+| P1-5 多模态 | G6 | `persistent-claude.ts`、`claude-runtime.ts`、`handlers/deliver.ts` |
+| P1-6 effort/模型 | G7 | `config.ts`、`persistent-claude.ts`、`claude-print.ts` |
+| P1-7 长/后台任务 | G8、G9 | `persistent-claude.ts`、`idle-reclaimer.ts`、`config.ts` |
+| P1-8 观察性 | G11 | `claude-stream.ts`、`claude-runtime.ts`、`agent-observation.ts`、`terminal-log.ts` |
+| P1-9 slash 命令 | G10 | `agent-runtime-dispatch.ts`、`agent-session-store.ts` |
+| P2-10 协议硬化 | G12 | `persistent-claude.ts`、`command-resolver.ts`、`agent-sessions.ts` |
+| P2-11 SDK 评估 | G2/G6 架构层 | （决策项，非代码） |
+
+### P0-1 · per-agent 权限档位（whitelist / host / full） — ✅ 已落地（2026-11-04）
+
+- **argv 各档**（`command-presets.ts:24-66`）：
+  - `whitelist`（默认）：`--allowedTools=<默认集 + 用户 MCP 前缀>`（`getClaudePermissionArgs({mode,cwd})`）；
+  - `full`：`--permission-mode bypassPermissions --allow-dangerously-skip-permissions`——probe C 实测 bypass 单旗已够，第二旗为双保险（probe E 验证无害，兼容无 `skipDangerousModePermissionPrompt` 的机器）；
+  - `host`：回落 `whitelist` + 每进程 warn 一次（P0-2 未落地，`resolveClaudePermissionMode`）；
+  - 所有档位追加可选 `--disallowedTools`。
+- **旋钮**：`SLOCK_CLAUDE_PERMISSION_PROFILE`（daemon 默认档 whitelist|host|full）、`SLOCK_AGENT_DISALLOWED_TOOLS`、`SLOCK_AGENT_ALLOW_USER_MCP=0`（`config.ts`）。解析序：agent profile → env 默认 → whitelist。
+- **identity**：whitelist 档 identity 逐字节不变（不重建会话）；full 档 `identity(runtime, model, "perm:full")`——切档换 warm process，`--resume` 继续原会话（`agent-runtime-profile.ts`）。
+- **用户 MCP 自动放行**（`claude-user-mcp.ts`）：`~/.claude.json` 顶层 `mcpServers`（对象取键 / 数组取 `.name`）+ `projects[<cwd>]`（`\`→`/`、尾 `/`、大小写不敏感匹配）+ 学习缓存 `.slock/claude-mcp-servers.json`（init.mcp_servers 落缓存、cap 200）——plugin server 只从 init 学到，**下一次 spawn 起放行**；`slock` 排除；前缀归一 `[^A-Za-z0-9_-]→_` 为推断（probe E 模型列 `NONE`）。
+- **server PATCH 契约**（`agents-public.ts`）：`permissionMode` — undefined 保留 / `null`|`""` 清除 / `whitelist`|`full` 设置；400 codes：`permission_mode_unsupported`（host）/`permission_mode_invalid`/`permission_mode_runtime`（非 claude 显式设档）；runtime 切非 claude 静默丢键；model-only PATCH 保留；生效变化记 `agent.permission_mode.change`（`{name, from, to}`，与 UPDATE 同事务，`appendEvent`）；`agent:start` config 携带；people profile 响应透出 `permissionMode`。
+- **web**：「权限档位」行（`MemberProfileBody.vue` + `InlineAgentField.vue`）——仅 ownedByMe + claude；full 选项保存前 window.confirm 风险提示；host 显示禁用。
+- **与用户敲定的取舍**：server 侧 owner-only 门（`requireOwnAgent`），无额外 daemon 侧确认 env；whitelist 档默认自动放行用户 MCP。
+- **文件**：`config.ts`、`claude-user-mcp.ts`（新）、`command-presets.ts`、`agent-runtime-profile.ts`、`handlers/inbound.ts`、`handlers/agent.ts`、`agent-runtime.ts`、`agent-runtime-driver.ts`、`drivers/claude-runtime.ts`、`agent-runtime-dispatch-headless.ts`、`drivers/persistent-claude.ts`（+init 观察 `observeInit`）、`claude-print.ts`、`agents-public.ts`、`people.ts`、shared `index.ts`、`InlineAgentField.vue`、`MemberProfileBody.vue`。
+- **已知限制**：plugin MCP server 需第二次 spawn 才放行（init 学习滞后一拍）；前缀归一规则未实证；**冻结 PTY 路径忽略档位**（`getClaudePermissionArgs()` 零参恒 whitelist）；host 档需 P0-2；full 档不改 env 白名单（P0-4 未做），provider/dev env 缺口依旧。
+
+### P0-2 · 实现 stream-json control 协议（interrupt / can_use_tool / set_*）
+
+- **目标**：拿到 CLI 的「Esc 打断」「权限问答」「AskUserQuestion 问答」三个等价物。
+- **改法**：`PersistentClaude` 增加 control 帧读写：`request_id` 关联 request/response；出向 `interrupt`（实现 claude driver 的 `cancelTurn` → 接现有 `agent:cancel-turn` WS，`agent-runtime.ts:859-876`）；入向 `can_use_tool`（配 `--permission-prompts host`）→ **复用 bridge 已建的 interrupt store + `interrupt:resolve` 审批卡链路**（`agent-runtime-interrupt-store.ts`、`handlers/index.ts:67-80`）在 Slock 里弹审批；AskUserQuestion 同理映射为 interrupt + 文本恢复。可选 `set_model`/`set_permission_mode`。**帧形状必须先对照 2.1.274 二进制或 Claude Agent SDK 源码核实——当前全部按假设处理。**审批挂起期间必须暂停沉默看门狗（G8）。
+- **风险**：control 协议无官方公开文档（SDK 内部）；错误帧可能使 CLI 卡住 → 需超时 + 降级（不答 = 维持 deny）。
+- **验证**：实机抓包 control 帧形状（`--permission-prompts host` + 白名单外工具）；`persistent-claude.test.ts` 加 control 往返用例；`agent-runtime-driver.test.ts` 加 `cancelTurn` 契约用例。
+
+### P0-3 · daemon 注入配置与 cwd 解耦 → 允许真实项目 cwd —— ✅ 已落地（2026-11-04）
+
+- **argv（persistent + one-shot 同路，`persistent-claude.ts:194-198` / `claude-print.ts:56-59`）**：
+  - `--mcp-config=<slockDir>/mcp/<safe-agent-name>.json`——由 `writeAgentMcpConfigFile`（`agent-mcp-config.ts:80-105`）写入，`mkdirPrivateSync` + `0600`，内容仍是 `{mcpServers:{slock:{...}}}`、token 只含文件路径不含明文。
+  - 每个附加目录一个 `--add-dir=<dir>`——projectDir 生效时**专属工作区排在首位**（MEMORY.md/deliverables/token 文件仍需可达），随后是 resolved addDirs。
+  - `--effort <v>` 每 spawn 都传（G7，见上）。
+  - variadic 旗标统一 `=` 形式（G12 加固）。
+- **不需要 `--settings`**：probe F 证实 `--mcp-config` 加载的 server 是 `source:"dynamic"`、`status:"connected"`、**无信任提示**——`enableAllProjectMcpServers` 等价物不必要；effort 走旗标。**不加 `--strict-mcp-config`**（用户 MCP 保持加载 = parity）。项目自己的 `.mcp.json` 遵循用户既有 approvals（不强制信任）——**未实机验证**。
+- **遗留清理（G5，`cleanupLegacyWorkspaceClaudeFiles`，`agent-mcp-config.ts:117-194`）**：只在 headless claude spawn（`needsSpawn`）时对 `agentWorkspacePath` 执行，**绝不对 projectDir/addDirs**——
+  - `CLAUDE.md` → 改名 `CLAUDE.md.pty-legacy`（冲突 +`.<ts>`），不删内容；
+  - `.mcp.json`：`mcpServers` 仅 `slock` → 整删；slock + 其它 → 只摘 `slock` 重写；无 slock / 不可解析 → 原样保留 + warn（review 修复：此时 `enableAllProjectMcpServers` **不摘**）；
+  - `.claude/settings.local.json`：摘 `effortLevel`；`.mcp.json` 已无时顺带摘 `enableAllProjectMcpServers`；摘空 → 删文件（目录留着）。
+  - 冻结 PTY spawn 仍会经 `writeMcpConfig` 重建这些文件（无害——PTY 冻结保留）。
+- **projectDir/addDirs（daemon 侧校验，`agent-project-dir.ts`）**：绝对路径、无 NUL/换行/引号、存在且是目录、非文件系统根、realpath 归一、不得在 slockDir() 内/等于/包含 slockDir（`path.relative` 判别，win32 大小写不敏感——review 修复的 startsWith bug）；addDirs 去重、滤掉与 cwd 相同项、cap 10。**无效 projectDir → 回落专属工作区 + daemon warn 日志**（回落是产品语义，不报错）。实操注意：daemon 从仓库根运行时其状态目录是 `<repo>/.slock`——**该仓库本身不能作 projectDir**，要用请把 `SLOCK_STATE_DIR` 指到项目外。
+- **identity/会话**：无目录设置时 identity 与旧值逐字节一致（不重建会话）；设了 projectDir/addDirs 追加 `proj:<dir>` / `add:<sorted|>` 段（排在 `perm:full` 后，`agent-runtime-profile.ts:138-155`）。identity 变化 → `invalidateOnIdentityChange`（`agent-runtime.ts:557-567`）已含 `agentSessionStore.forget(name)`——Claude 会话按 cwd 分桶，跨 cwd `--resume` 必失败，旧 id 必须丢（这不是新增代码，是既有路径已覆盖）。
+- **系统提示项目模式**（`system-prompt.ts:64-71,82-84,99-101,118-120,139-156`）：`dirs.projectDir` 生效时切项目叙述——cwd 是用户项目（遵循项目自身 CLAUDE.md/约定）、持久工作区是绝对路径 `workspacePath`（MEMORY.md/`deliverables/` 恒绝对路径）；不传 dirs 时输出与旧版**逐字节一致**（测试锁定）。
+- **server PATCH（`agents-public.ts`）**：`projectDir`（string|null|""）、`addDirs`（string[]|null|[]）；只校形状（POSIX `/`、Windows 盘符、UNC、≤1024、无 NUL/换行/引号）→ `project_dir_invalid`；显式非空值设到非 claude → `project_dir_runtime`；runtime 切到非 claude 静默丢键；与 permissionMode 共用 preserve 逻辑（无关 PATCH 全保留）；审计 `agent.project_dir.change` `{name, from:{projectDir,addDirs}, to:{...}}` 与 UPDATE **同事务**（permission_mode 变化共用同一 tx，各一条事件）；agent:start config 携带两键。**隐私**：路径是机主隐私——GET /agents 对非属主行摘键（daemon 用 `mine=1` 不受影响）；people 档案仅 `ownedByMe` 透出（`people.ts:502-503`）。
+- **web**（`MemberProfileBody.vue` / `InlineAgentField.vue`）：仅自己的 claude agent 显示「项目目录」（空=专属工作区默认，清空→null）与「附加目录」（逗号/换行分隔 → `string[]`，空→null）；`toPatchValue` 通用 prop 做草稿→非字符串值转换。
+- **review 捕获并修复的 bug**：① win32 下 startsWith 判别不出 slockDir containment（realpath 返回反斜杠）→ `path.relative` 判别；② `.mcp.json` 无 slock 时误摘 `enableAllProjectMcpServers`；③ web `addDirs` saved 回调存原始字符串致 `join` TypeError → 共用 `parseAddDirsDraft`。
+- **已知限制**：冻结 PTY 忽略 projectDir（不接线）；无效路径只在 daemon 日志有 warn（web 无反馈）；多 agent 同 projectDir 可并发改文件（无锁）；deliverables/MEMORY.md 恒在专属工作区（不随项目）；项目 `.mcp.json` 信任行为未实机验证；隐私无第二用户测试（infra 不支持，owner 闸是两个一行条件）。
+
+### P0-4 · provider / 鉴权 env 的显式通道
+
+- **目标**：不靠松 generic 白名单，给 agent 独立的 API key / Bedrock / Vertex / relay 配置。
+- **改法**：复用 `runtime-secret-store.ts`（manifest `secretRefs` 取值，已是 bridge 机制）给 claude 注入 `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`（env 注入，不落盘）；`agent-env-whitelist.ts` 新增两组可选放行——**provider 组**（`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`、`ANTHROPIC_SMALL_FAST_MODEL`、`CLAUDE_CODE_USE_BEDROCK`/`CLAUDE_CODE_USE_VERTEX`、`AWS_REGION`/`AWS_PROFILE`、`ANTHROPIC_VERTEX_PROJECT_ID`、`NODE_EXTRA_CA_CERTS`、非敏感 `CLAUDE_CODE_*`）与**开发对等组**（`SSH_AUTH_SOCK`、`GIT_SSH_COMMAND`、`PSModulePath`、`EDITOR`、`DOCKER_*`、`KUBECONFIG`、`SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`）——挂 parity profile 开关而非默认。启动预检从「二进制存在」（`daemon-core.ts:415` `checkClaude`）升级为探测登录态（`claude auth` 是否有 status 子命令：**待实机验证**）。
+- **风险**：secret 经 env 进子进程（同机可读 env）——与现有 token 文件纪律（O11）冲突时优先文件/句柄通道；`ANTHROPIC_*` 误放行到普通 profile 会改变计费归属。
+- **验证**：`agent-env-whitelist.test.ts` 加两组放行 + `*_KEY` 仍默认拒绝用例；`spawn-env.test.ts` 断言 secret 只经指定通道。
+
+### P1-5 · 多模态输入
+
+- **改法**：stdin `content` 改 block 数组；图片附件由 daemon 用 scoped token 下载字节 → base64 `image` block（尺寸上限 + mime 白名单）；非图片附件下载到 `workspace/inbox/` 并在 prompt 里给本地路径。前提：claude driver 停止忽略 `request.message.attachments`（`claude-runtime.ts:190-191`）。**stream-json 下 image block 输入是否被 2.1.274 接受：待实机验证**（SDK 支持，裸协议形状要抓）。
+- **验证**：`deliver-attachments.test.ts` 扩到「图片 → base64 block」断言；实机发截图看模型视觉理解。
+
+### P1-6 · effort / 模型参数完整化——effort 半 ✅（2026-11-04）
+
+- **effort（已做，并入 P0-3/G7）**：`--effort` 每 spawn 传入（全 5 值，默认 `medium`，`SLOCK_AGENT_EFFORT` 覆盖）；`parseAgentEffort` 已扩 `xhigh|max`（`config.ts:174-179`）；`settings.local.json` 写一次通道已废（遗留清理摘旧 `effortLevel` 键）。
+- **模型（仍未做）**：`--fallback-model` 接线；模型校验放宽到接受 `[1m]` 类括号别名但仍禁空白/shell 元字符。
+- **验证**：`config.test.ts`（5 值断言）/`persistent-claude.test.ts`（argv 断言）已过；实机 `sonnet[1m]` 未验。
+
+### P1-7 · 长任务 / 后台任务生命周期
+
+- **改法**：看门狗工具感知——`tool.start` 未配 `tool.end` 期间用 `SLOCK_PERSISTENT_TOOL_MS`（如 30min）替代 300s 沉默阈值；`SLOCK_STARTUP_TIMEOUT_MS` 入 config（修 §8.9i）；空闲回收前检查存活后台 shell（跟踪 `run_in_background` 的 tool_use / `TaskOutput`（2.1.274 实名），**其事件形态待实机验证**）有则不回收；`result` 后的已知类型事件（已有通道，见 G9 分析）映射成观察帧 + 可选频道通知。
+- **验证**：`persistent-claude.test.ts` 加「tool 开洞中不判沉默」用例；`idle-reclaimer.test.ts` 加后台存活守卫。
+
+### P1-8 · 观察性补齐（parity 自检面）
+
+- **改法**：`claude-stream.ts` 建模 init 全字段并把 tools/mcp_servers（含连接状态）/slash_commands/permissionMode/apiKeySource 按 agent 落盘 + 档案页展示——「这个 agent 实际拿到了什么」自检；result `permission_denials` 透出为频道警告帧；建模 `tool_progress`/`rate_limit`/`compact_boundary`；`--forward-subagent-text`/`--include-hook-events` 作观察级开关；headless transcript 写 `terminal-log`（`terminal-log.ts` 复用）。
+- **验证**：`claude-runtime.test.ts`/`agent-observation.test.ts` 帧断言；`p1-13-protocol.test.ts` 收窄行为回归。
+
+### P1-9 · slash 命令 / compact 入口
+
+- **改法**：机主可从 Slock 发 `/compact` `/clear` 或自定义命令（daemon 侧 allowlist）；**stream-json user 文本以 `/` 开头是否会执行命令：待实机验证**——若 CLI 只把 `/` 当字面文本，则需 control 帧或 spawn 期 `--settings` hooks 替代。`/clear` 实现必须同步 `agentSessionStore.forget`（否则下次 `--resume` 接回旧会话）。
+- **验证**：实机 `{"type":"user","message":{"content":"/compact"}}` 看是否出 `compact_boundary`。
+
+### P2-10 · 协议硬化
+
+- **改法**：显式传 `-p`（help 文档形态要求 stream-json 配 `-p`；daemon 不传 `-p` 属偏离文档形态。需实机验证 `-p` 下常驻多回合语义不变，并对照 Agent SDK 源码确认其拉起参数）；`--replay-user-messages` 做投递回执；daemon 侧 `--session-id <uuid>` 确定性指派（替代从 init 学 id 的间接路径，`--fork-session` 供 D2 线程级分叉）；spawn 优先走解析出的 `.exe` 避免 `shell:true`。
+- **验证**：实机 `-p` 常驻多回合；新增 `command-resolver.test.ts` 断言 exe 优先（当前无此测试文件）。
+
+### P2-11 · 战略选项：换官方 Claude Agent SDK
+
+- **主张**：`@anthropic-ai/claude-agent-sdk` 直接给 control 协议、canUseTool 回调、interrupt、图片输入、typed message、hook 回调——P0-2/P1-5/G2 的大头即插即用。
+- **代价**：新依赖 + 版本耦合；丢 `PersistentClaude` 已验证的 procGen 守卫/resume 兜底/沉默超时语义；Windows spawn 行为要重验证。
+- **建议**：**先做 1 天 spike** 对比「自研 P0-2」与「SDK 封装」，在动手 P0-2 前拍板；SDK API 细节本轮未核实，本文不写断言（标注「待验证」）。
+
+## 5. 安全边界与建议的 profile 矩阵
+
+| 维度 | `whitelist`（默认） | `host` | `full` |
+|---|---|---|---|
+| 权限参数 | `--allowedTools=<默认集+用户 MCP 前缀>`（`command-presets.ts`） | 白名单 + `--permission-prompts host` + control 应答 | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions`（probe C/E 实测） |
+| 工具面 | 默认集内置 + mcp__slock + 用户 MCP 前缀 | 白名单外工具经 Slock 审批卡放行 | 全部（含用户 MCP/Skill/AskUserQuestion） |
+| env | 现白名单（`agent-env-whitelist.ts`） | + provider/开发对等组（P0-4，可选） | 同 whitelist（**P0-4 未做**——provider/dev env 缺口依旧） |
+| settings 源 | user+project+local（CLI 默认） | 同左，或 `--setting-sources` 收敛 | 同左 |
+| cwd | 专属工作区（默认）或 owner 配置的 `projectDir` + `--add-dir`（P0-3 ✅） | 同 whitelist（PTY 冻结不支持 projectDir） | 同 whitelist |
+| 谁能开 | 任何人（默认） | **机主**（server `requireOwnAgent`） | **机主**（server `requireOwnAgent`），建议仅私有 agent/DM |
+| 审计 | tool_use/tool_result 审计流（C1） | + 审批决定落审计 | + 变更事件 `agent.permission_mode.change`（同事务）+ spawn warn + web 确认 |
+| 风险定位 | 现状安全基线 | 「近似 parity + 人在环」**推荐档** | prompt injection = 机主机上任意执行 |
+
+**建议**：`host` 是「能力近 parity、危险动作有人确认」的推荐形态；`full` 只在「这个频道里只有机主自己会发消息」的前提下才合理。
+
+**非目标（本批不做）**：不给冻结 PTY 层加任何 parity 能力（新 runtime/新能力一律 headless，decoupling audit §4.5）；不动 A1 队列/状态机/成本门等已 runtime 无关的编排层；不把 `SLOCK_ENV_INHERIT=1` 当产品通道（它是排障回退，全量 env 泄给子进程）；不在 whitelist 档追求「假装 parity」——白名单档的定位是安全基线，parity 需求走 `host`/`full` 显式选择。
+
+## 6. 建议落地顺序与验证计划
+
+### 顺序
+
+1. **零风险快修**（先做，不等 profile 机制）：~~允许列表自动扩 `mcp__<名>`+`Skill`~~ ✅ P0-1 已做（2026-11-04，实名 `TaskOutput`/`TaskStop`）；~~清陈旧 `CLAUDE.md`（G5）与 `effortLevel` write-once（G7）~~ ✅ P0-3 已做（2026-11-04）。
+2. ~~**P0-3**（cwd/注入解耦——是 G4 的前置，也清掉 G5 根因）~~ ✅ 已落地（2026-11-04，见 §4 P0-3）。
+3. **P2-11 spike（1 天）→ 决定 P0-2 走 SDK 还是自研** —— **当前建议下一步**。
+4. **P0-2**（control 协议，parity 核心）——待 spike 结论。
+5. **P0-4**（provider env）。
+6. P1-5 → P1-8 → P1-6（模型半）→ P1-7 → P1-9 → P2-10 按收益排。
+
+### 动手前必须实机验证的探针清单（本文全部假设出处）
+
+| # | 探针 | 影响项 |
+|---|---|---|
+| 1 | ~~`bypassPermissions` 在非交互 stream-json 是否还需 `--allow-dangerously-skip-permissions`/`--dangerously-skip-permissions`~~ ✅ probe C：单旗已够（2.1.274） | P0-1 |
+| 2 | control_request 帧形状（`--permission-prompts host` + 白名单外工具抓包）：`can_use_tool` 请求/应答 schema、`interrupt` 出向帧 | P0-2 |
+| 3 | AskUserQuestion 在 host 模式的 request 形状 | P0-2 |
+| 4 | stream-json 输入 image content block 是否被接受 | P1-5 |
+| 5 | user 文本 `"/compact"` 是否触发命令（出 `compact_boundary`？） | P1-9 |
+| 6 | `--model sonnet[1m]` 是否被接受 | P1-6 |
+| 7 | `-p` 与常驻 stream-json（多回合 keep-alive）语义 | G12/P2-10 |
+| 8 | `claude auth` 是否有非交互 status 子命令 | P0-4 |
+| 9 | ~~`--mcp-config` 加载的 server 是否免信任确认（`enableAllProjectMcpServers` 等价物）~~ ✅ probe F：`source:"dynamic"`、`status:"connected"`、无信任提示 | P0-3 |
+| 10 | ~~result 事件是否携带 `permission_denials` 字段~~ ✅ probe B：存在，`{tool_name, tool_use_id, tool_input}[]` | P1-8 |
+
+### 2026-11-04 实机探针记录（P0-1，数据：`docs/2026-11-04/_p0-1-probe-report.json`）
+
+探针按 daemon 方式 spawn（`resolveClaudeBinary` + `buildAgentEnv({})`、无 `-p`、stream-json、haiku）。
+原始 stdout.jsonl/stderr 未归档入库（仅保留 `report.json` 摘要）。
+
+| # | args（base 之外） | 结果 | 关键证据 |
+|---|---|---|---|
+| A | `--allowedTools=Read` | `result/success` | init 25 顶层键、25 tools、mcp_servers `[plugin:ecc:chrome-devtools pending]`、permissionMode=`default`、apiKeySource=`none`、version=`2.1.274`；result 有 `permission_denials` |
+| B | `--allowedTools=Read` | probe-b.txt 未创建、result/success | `system/permission_denied` + `result.permission_denials`（Write×2、Bash×1 结构化）；GateGuard hook tool_result 拦截可见 |
+| C | `--permission-mode bypassPermissions` | probe-c.txt 创建 | init.permissionMode=`bypassPermissions`——单旗已够，无需 `--dangerously-skip-permissions` |
+| D | bypass + `--disallowedTools=Write` | probe-d.txt 未创建 | Write 从 init.tools **移除**（24 项）；tool_result `No such tool available: Write`；`permission_denials: []`（与 B 机制不同） |
+| E | bypass + `--allow-dangerously-skip-permissions` | probe-e.txt 创建 | 第二旗无害兼容（无 `skipDangerousModePermissionPrompt` 的机器双保险）；模型列 `mcp__` 工具为 `NONE` → 前缀归一规则保持推断 |
+
+### 2026-11-04 实机探针记录（P0-3，数据：`docs/2026-11-04/_p0-3-probe-report.json`）
+
+同 harness（`resolveClaudeBinary` + `buildAgentEnv({})`、无 `-p`、stream-json、haiku）；cwd 均为全新空目录。
+
+| # | args（base 之外） | 结果 | 关键证据 |
+|---|---|---|---|
+| F | `--mcp-config=<slock 配置>` + `--allowedTools=Read,mcp__slock` + `--effort=medium` | `result/success` | init.mcp_servers 含 `{slock, connected, dynamic}`；init.tools 出现 17 个 `mcp__slock__*`（send_message/dispatch_task/read_history/upload_attachment 等）；**零信任/审批事件** |
+| G | `--add-dir=<probe-g-b>` + `--allowedTools=Read,Write,Edit` + `--effort=xhigh` | probe-g.txt 创建 | Glob `probe-g-b` 成功；Glob **未 add 的父目录** → `permission_denied` `decision_reason_type:"workingDir"`；init.cwd=probe-g-a，add-dir 不出现在 init 任何键 |
+| G2（对照） | 无 `--add-dir` + `--allowedTools=Read,Write,Edit` + `--effort=max` | probe-g2.txt **仍创建** | Glob `probe-g2-b` → `permission_denied`/`workingDir`；Write cwd 外成功 → **Write 不受 working-dir 限制，--add-dir 只扩读侧** |
+
+附注：`--effort` 收 `medium|xhigh|max` 三值实测通过（连同 low/high 共 5 值接入）；`plugin:ecc:chrome-devtools` 在 F 中 `status:"failed"`（plugin server 启动不稳定，与 P0-1 probe A 的 `pending` 对比见原报告）。
+
+### 测试扩展点（每个改动对应既有文件）
+
+- `persistent-claude.test.ts`：control 往返、tool-aware 看门狗、`-p`/`--session-id`/exe-spawn 参数断言。
+- `claude-runtime.test.ts`：init 全字段建模、`permission_denials`/`tool_progress`/`compact_boundary` 归一化、attachments → block 数组。
+- `command-presets.test.ts`：三档 permission profile 参数、disallowedTools。
+- `agent-env-whitelist.test.ts`：provider/开发对等组放行、`*_KEY` 默认仍拒。
+- `spawn-env.test.ts`：不再写 cwd `.mcp.json`/`settings.local.json`、argv 含 `--mcp-config`/`--settings`/`--effort`。
+- `deliver-attachments.test.ts`：图片 → base64 block、文件 → inbox 路径。
+- `agent-runtime-driver.test.ts`：`cancelTurn` 契约；`agent-runtime-interrupt-store.test.ts`：can_use_tool → 审批记录复用。
+
+## 7. P0-1 验证记录（2026-11-04）
+
+- **typecheck**：`tsc --noEmit` daemon / server **0 errors**；shared `tsc` 构建 **0**；web `vue-tsc --noEmit` **0**。
+- **daemon vitest**：变更/新增测试文件 9 个 **134/134 通过**（`command-presets`、`claude-user-mcp`(新)、`agent-runtime-profile`、`persistent-claude`、`claude-runtime`、`p1-13-protocol`、`agent-runtime`、`private-dir`、`agent-workspace`）；全量套件 **1016/1020**——唯一失败 `sarp-langgraph-e2e`（需真实 Python worker，本机 PATH 只有 WindowsApps 商店 stub，与环境相关、与本次改动无关）。
+- **server vitest**：`agents.test.ts` **27/27 通过**（真实 Postgres；新增 P0-1 describe 覆盖 set/preserve/clear/host 400/invalid 400/non-claude 400/审计写与不写）。
+- **biome**：触改文件 `biome check` 通过（organizeImports/format 已就修）。
+- **测试隔离**：`test/setup-env.ts`（vitest setupFiles）把 `CLAUDE_CONFIG_DIR`/`SLOCK_STATE_DIR` 指到 per-run 临时目录，发现/缓存逻辑不读本机真实 `~/.claude.json`/`.slock`。
+- **未做的人工验收**：端到端未跑通——真实 daemon + web 里把一个 agent 切到 full、确认 spawn argv 含 bypass 旗标、切回 whitelist 后 warm process 以旧 identity 重建。建议作为上线前手动验收步骤。
+
+### P0-3 验证记录（2026-11-04）
+
+- **typecheck**：`tsc --noEmit` daemon / server **0 errors**；shared `tsc` 构建 **0**；web `vue-tsc --noEmit` **0**。
+- **daemon vitest（final gate，全量套件）**：**1039 通过 / 1 失败 / 2 跳过（1042）**——唯一失败仍是 `sarp-langgraph-e2e`（需真实 Python worker，本机无 Python，与改动无关的既有基线）。review rework 后的定向批次 **93/93**（agent-project-dir / agent-mcp-config / persistent-claude / claude-runtime / agent-runtime-dispatch-headless）。
+- **server vitest**：`agents.test.ts` **28/28 通过**（真实 Postgres；新增 P0-3 describe 覆盖 set/preserve 双向/clear/invalid 400/runtime 400/审计写与不写）。
+- **新/扩测试文件**：`agent-project-dir.test.ts`（新：abs/exist/dir/根/自身-子-父-兄弟 containment/win32 大小写变体/dedupe/cap）；`agent-mcp-config.test.ts`（新：flag 文件路径/内容/无 token、CLAUDE.md 改名+冲突、slock-only 删、混合重写、无 slock 保留+enableAll 不摘、settings 摘键/空文件删、坏 JSON 不动）；config（effort 5 值）；agent-runtime-profile（identity 无目录不变/有目录变）；persistent-claude（`=` 形式 argv）；claude-runtime（persistent opts + claudePrint 尾参透传）；system-prompt（无 dirs 逐字节一致/项目模式含两绝对路径）；p1-13-protocol（flat+嵌套解析）；agent-runtime-dispatch-headless（5 参签名断言）；spawn-env 原样通过。
+- **未做的人工验收**：web 里设 projectDir → 确认 spawn cwd 与 `--add-dir`/`--mcp-config`/`--effort` argv 进 daemon 日志、agent 读到项目 CLAUDE.md、既有工作区 CLAUDE.md 被改名为 `.pty-legacy`、清空 projectDir 后回落专属工作区且换新会话。
+
+## 附录 · 证据索引
+
+- 全部 file:line 取证与 `claude --help`（2.1.274）全文：`docs/2026-10-29/_claude-cli-raw-findings.md`
+  - §1 spawn 三条路径与 binary 解析 → 本文 §1/G4/G12
+  - §2 权限与 `--allowedTools` → G1
+  - §3 env 白名单明细 → G3
+  - §4 settings/工作区 → G4/G5
+  - §5 stream-json 覆盖 → G2/G10/G11/G12
+  - §6 生命周期上限表 → G8/G9
+  - §7 模型/effort → G7
+  - §8 附件 → G6
+  - §9 交互/鉴权 → G2/G3
+  - §10 观察上行 → G11
+  - §13 help 旗标 diff → 本文 §4 各 P 项的可用旗标池
+- 历史依据：`docs/2026-09-19/02-daemon-completion-report.md`（A0 实测、§8.13/§8.14 归因、§12 回归）、`docs/2026-09-20/01-daemon-claude-decoupling-audit.md`（耦合清单）、`docs/2026-08-20/02-daemon-evolution-tracker.md`（P2 批未启动）。

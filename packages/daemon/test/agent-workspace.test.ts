@@ -1,6 +1,6 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { safeAgentDirName } from "../src/agent-dir-name.js";
 import { agentWorkspacePath } from "../src/agent-startup.js";
 import { isAllowedWorkspaceRel, listWorkspaceFiles, readWorkspaceFile } from "../src/agent-workspace.js";
@@ -20,7 +20,15 @@ function withWorkspace(agentName: string, files: Record<string, string>): string
   return root;
 }
 
+// P0-1：setup-env 把 SLOCK_STATE_DIR 指到临时目录做全局隔离；本文件的 fixture
+// 本就固定落在 repo .slock/workspaces（afterEach 自清），显式指回保持夹具与
+// 读取端 slockDir() 一致（「除非测试显式覆盖」的用例）。
+beforeEach(() => {
+  process.env.SLOCK_STATE_DIR = join(origCwd, ".slock");
+});
+
 afterEach(() => {
+  delete process.env.SLOCK_STATE_DIR;
   while (tmpRoots.length) {
     rmSync(tmpRoots.pop()!, { recursive: true, force: true });
   }

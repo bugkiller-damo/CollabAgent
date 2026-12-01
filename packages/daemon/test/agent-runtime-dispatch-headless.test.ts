@@ -295,7 +295,14 @@ describe("dispatchHeadlessTurn 会话锁 / stale 清理 (P1.12)", () => {
 
     // 系统提示拿到确定事实（A3 起 writeSystemPromptFile 去频道化，不再收 channelName）
     expect(fetchDispatchContextMock).toHaveBeenCalledWith("http://fake.test", "test-key", "id-alice", "general");
-    expect(writeSystemPromptFileMock).toHaveBeenCalledWith("alice", true, {}, ctx);
+    expect(writeSystemPromptFileMock).toHaveBeenCalledWith(
+      "alice",
+      true,
+      {},
+      ctx,
+      // P0-3：第 5 参是 projectDir 上下文（无目录设置 → projectDir undefined）
+      expect.objectContaining({ workspacePath: expect.any(String) }),
+    );
     // 回合消息尾部附角色行（原始 userMsg 不被破坏）
     const sent = FakePersistentClaude.instances[0]!.sent[0]!;
     expect(sent).toContain("hello");

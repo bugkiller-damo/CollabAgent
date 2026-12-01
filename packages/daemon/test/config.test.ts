@@ -134,7 +134,7 @@ describe("config / loadDaemonEnv", () => {
   it("agentEffort accepts low/medium/high and falls back otherwise", () => {
     expect(loadDaemonEnv({ SLOCK_AGENT_EFFORT: "HIGH" }).agentEffort).toBe("high");
     expect(loadDaemonEnv({ SLOCK_AGENT_EFFORT: "low" }).agentEffort).toBe("low");
-    expect(loadDaemonEnv({ SLOCK_AGENT_EFFORT: "max" }).agentEffort).toBe("medium");
+    expect(loadDaemonEnv({ SLOCK_AGENT_EFFORT: "ultra" }).agentEffort).toBe("medium");
     expect(loadDaemonEnv({}).agentEffort).toBe("medium");
   });
 
@@ -175,5 +175,15 @@ describe("parsePositiveInt / parseNonNegativeInt", () => {
     expect(parseNonNegativeInt("0", 7)).toBe(0);
     expect(parseNonNegativeInt("-1", 7)).toBe(7);
     expect(parseNonNegativeInt("2.2", 7)).toBe(2);
+  });
+});
+
+describe("P0-3：effort 五值解析", () => {
+  it("SLOCK_AGENT_EFFORT 收 low/medium/high/xhigh/max，非法回落 medium", () => {
+    for (const v of ["low", "medium", "high", "xhigh", "max"]) {
+      expect(loadDaemonEnv({ SLOCK_AGENT_EFFORT: v }).agentEffort).toBe(v);
+    }
+    expect(loadDaemonEnv({ SLOCK_AGENT_EFFORT: "bogus" }).agentEffort).toBe("medium");
+    expect(loadDaemonEnv({}).agentEffort).toBe("medium");
   });
 });

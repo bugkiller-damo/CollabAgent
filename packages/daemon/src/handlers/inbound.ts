@@ -18,6 +18,7 @@ import type {
   WsReminderFire,
   WsToDaemonMessage,
 } from "@collabagent/shared";
+import { parseClaudePermissionMode } from "@collabagent/shared";
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -31,7 +32,14 @@ const asStringList = (v: unknown): string[] | undefined =>
 
 const readRuntimeProfile = (v: unknown): AgentRuntimeProfile | undefined => {
   if (!isRecord(v)) return undefined;
-  return { runtime: asString(v.runtime), model: asString(v.model), entrypoint: asString(v.entrypoint) };
+  return {
+    runtime: asString(v.runtime),
+    model: asString(v.model),
+    entrypoint: asString(v.entrypoint),
+    permissionMode: parseClaudePermissionMode(v.permissionMode),
+    projectDir: asString(v.projectDir),
+    addDirs: asStringList(v.addDirs),
+  };
 };
 
 const readAgentStartAgent = (v: unknown): WsAgentStartAgent | undefined => {
@@ -57,6 +65,9 @@ const readAgentStartConfig = (v: unknown): WsAgentStartConfig | undefined => {
     runtime: asString(v.runtime),
     model: asString(v.model),
     entrypoint: asString(v.entrypoint),
+    permissionMode: parseClaudePermissionMode(v.permissionMode),
+    projectDir: asString(v.projectDir),
+    addDirs: asStringList(v.addDirs),
     runtime_profile: readRuntimeProfile(v.runtime_profile),
   };
 };

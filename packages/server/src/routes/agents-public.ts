@@ -1,9 +1,16 @@
-import type { RuntimeEntrypointProbe } from "@collabagent/shared";
-import { isBridgeRuntime, normalizeRuntimeId, parseAgentDuty, WIRED_RUNTIME_IDS } from "@collabagent/shared";
+import type { ClaudePermissionMode, RuntimeEntrypointProbe } from "@collabagent/shared";
+import {
+  isBridgeRuntime,
+  normalizeRuntimeId,
+  parseAgentDuty,
+  parseClaudePermissionMode,
+  WIRED_RUNTIME_IDS,
+} from "@collabagent/shared";
 import type { FastifyInstance } from "fastify";
 import { sql } from "../db/connection.js";
 import { computerOnlineFor, decorateAgentPresence, setAgentDuty } from "../lib/agent-duty.js";
 import { requireOwnAgent } from "../lib/agent-helpers.js";
+import { appendEvent } from "../lib/audit.js";
 import { bridgeRuntimesEnabled } from "../lib/config.js";
 import { getUserOrgIds, isOrgOwner } from "../lib/orgs.js";
 import { isMachineOnline } from "../lib/presence.js";
@@ -22,7 +29,14 @@ import {
  * WP6：解析即归一 runtime——迁移前的存量行可能仍写旧别名（langchain/langgraph），
  * 下游分支/回显只见 "bridge"。
  */
-function parseRuntimeProfile(v: unknown): { runtime?: string; model?: string; entrypoint?: string } {
+function parseRuntimeProfile(v: unknown): {
+  runtime?: string;
+  model?: string;
+  entrypoint?: string;
+  permissionMode?: ClaudePermissionMode;
+  projectDir?: string;
+  addDirs?: string[];
+} {
   const rp = (() => {
     if (!v) return {};
     if (typeof v === "string") {
@@ -33,9 +47,35 @@ function parseRuntimeProfile(v: unknown): { runtime?: string; model?: string; en
       }
     }
     return v;
-  })() as { runtime?: string; model?: string; entrypoint?: string };
+  })() as {
+    runtime?: string;
+    model?: string;
+    entrypoint?: string;
+    permissionMode?: unknown;
+    projectDir?: unknown;
+    addDirs?: unknown;
+  };
   if (typeof rp.runtime === "string") rp.runtime = normalizeRuntimeId(rp.runtime);
-  return rp;
+  // 非法存量值直接丢弃（P0-1：只接受白名单内的档位）
+  const pm = parseClaudePermissionMode(rp.permissionMode);
+  if (pm === undefined) delete rp.permissionMode;
+  else rp.permissionMode = pm;
+  // P0-3：projectDir/addDirs 形状归一（路径有效性 daemon 侧才判，这里只保形状）
+  if (typeof rp.projectDir !== "string" || !rp.projectDir) delete rp.projectDir;
+  if (Array.isArray(rp.addDirs)) {
+    rp.addDirs = rp.addDirs.filter((x): x is string => typeof x === "string" && x.length > 0);
+    if (!(rp.addDirs as string[]).length) delete rp.addDirs;
+  } else {
+    delete rp.addDirs;
+  }
+  return rp as {
+    runtime?: string;
+    model?: string;
+    entrypoint?: string;
+    permissionMode?: ClaudePermissionMode;
+    projectDir?: string;
+    addDirs?: string[];
+  };
 }
 
 export async function agentPublicRoutes(app: FastifyInstance) {
@@ -93,6 +133,11 @@ export async function agentPublicRoutes(app: FastifyInstance) {
     return {
       agents: agents.rows.map((a) => {
         const rp = parseRuntimeProfile(a.runtime_profile);
+        // P0-3：projectDir/addDirs 是机主隐私（暴露本机目录布局）——非属主行摘键
+        if (String(a.user_id) !== String(req.user.sub)) {
+          delete rp.projectDir;
+          delete rp.addDirs;
+        }
         const decorated = decorateAgentPresence(a);
         const computerOnline = a.computer_machine_uuid
           ? isMachineOnline(String(a.user_id), a.computer_machine_uuid, String(a.server_id))
@@ -347,6 +392,9 @@ export async function agentPublicRoutes(app: FastifyInstance) {
       entrypoint,
       allowTerminalWatch,
       consentChannelInvite,
+      permissionMode,
+      projectDir,
+      addDirs,
     } = req.body || {};
     const sets: string[] = [];
     const params: any[] = [];
@@ -381,10 +429,55 @@ export async function agentPublicRoutes(app: FastifyInstance) {
       sets.push(`avatar_url = $${p++}`);
       params.push(avatarUrl);
     }
-    if (runtime !== undefined || model !== undefined || entrypoint !== undefined) {
+    let pmChange: { from: string; to: string } | undefined;
+    let dirChange: { from: unknown; to: unknown } | undefined;
+    if (
+      runtime !== undefined ||
+      model !== undefined ||
+      entrypoint !== undefined ||
+      permissionMode !== undefined ||
+      projectDir !== undefined ||
+      addDirs !== undefined
+    ) {
       // Phase 1：runtime_profile 整体重写时保留未提及的键——只改 model 不能抹掉
       // 已存的 entrypoint；entrypoint: null/"" 视为显式清除。
       const prevRp = parseRuntimeProfile(existing.rows[0]?.runtime_profile);
+      // P0-1：permissionMode 档位解析——undefined 沿用存量，null/"" 显式清除回默认；
+      // host 依赖 P0-2 control 协议暂未开放；其余非法值 400。
+      let nextPermissionMode: ClaudePermissionMode | undefined;
+      if (permissionMode === undefined) nextPermissionMode = prevRp.permissionMode;
+      else if (permissionMode === null || permissionMode === "") nextPermissionMode = undefined;
+      else if (permissionMode === "host") {
+        return reply
+          .status(400)
+          .send({ error: "permissionMode host not supported yet", code: "permission_mode_unsupported" });
+      } else {
+        const pm = parseClaudePermissionMode(permissionMode);
+        if (!pm) {
+          return reply.status(400).send({ error: "invalid permissionMode", code: "permission_mode_invalid" });
+        }
+        nextPermissionMode = pm;
+      }
+      // P0-3：projectDir/addDirs 解析——server 只校验形状（路径在 daemon 机上才有意义）：
+      // 绝对路径形态（POSIX / 或 Windows 盘符 / UNC）、≤1024、无 NUL/换行/引号；
+      // undefined 沿用存量，null/"" 显式清除，addDirs:[] 也清。
+      const pathShape = (s: unknown): s is string =>
+        typeof s === "string" &&
+        s.length <= 1024 &&
+        !/[\0\n\r"]/.test(s) &&
+        (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith("/") || s.startsWith("\\\\"));
+      let nextProjectDir: string | undefined;
+      if (projectDir === undefined) nextProjectDir = prevRp.projectDir;
+      else if (projectDir === null || projectDir === "") nextProjectDir = undefined;
+      else if (!pathShape(projectDir)) {
+        return reply.status(400).send({ error: "invalid projectDir", code: "project_dir_invalid" });
+      } else nextProjectDir = projectDir;
+      let nextAddDirs: string[] | undefined;
+      if (addDirs === undefined) nextAddDirs = prevRp.addDirs;
+      else if (addDirs === null || (Array.isArray(addDirs) && addDirs.length === 0)) nextAddDirs = undefined;
+      else if (!Array.isArray(addDirs) || addDirs.length > 10 || addDirs.some((d) => !pathShape(d))) {
+        return reply.status(400).send({ error: "invalid addDirs", code: "project_dir_invalid" });
+      } else nextAddDirs = addDirs;
       const nextEntrypoint =
         entrypoint === undefined
           ? prevRp.entrypoint
@@ -396,6 +489,29 @@ export async function agentPublicRoutes(app: FastifyInstance) {
       const nextRuntime =
         (typeof runtime === "string" ? normalizeRuntimeId(runtime) : undefined) ?? prevRp.runtime ?? "claude";
       const nextModel = model || prevRp.model || "sonnet";
+      // P0-1：档位只对 claude runtime 有意义——显式给非 claude 设档报 400；
+      // runtime 切到非 claude 时静默清掉存量键（不携带不残留，与 entrypoint 同规则）。
+      if (nextRuntime !== "claude") {
+        if (permissionMode !== undefined && permissionMode !== null && permissionMode !== "") {
+          return reply
+            .status(400)
+            .send({ error: "permissionMode only applies to claude runtime", code: "permission_mode_runtime" });
+        }
+        // P0-3：projectDir/addDirs 同规则——显式非空值设到非 claude → 400；runtime 切走静默丢键
+        if (projectDir !== undefined && projectDir !== null && projectDir !== "") {
+          return reply
+            .status(400)
+            .send({ error: "projectDir only applies to claude runtime", code: "project_dir_runtime" });
+        }
+        if (addDirs !== undefined && addDirs !== null && !(Array.isArray(addDirs) && addDirs.length === 0)) {
+          return reply
+            .status(400)
+            .send({ error: "addDirs only applies to claude runtime", code: "project_dir_runtime" });
+        }
+        nextPermissionMode = undefined;
+        nextProjectDir = undefined;
+        nextAddDirs = undefined;
+      }
       // 与 POST 同一规则：claude 等无 bridge entrypoint 的 runtime 不得携带/残留该键
       if (nextEntrypoint && !isBridgeRuntime(nextRuntime)) {
         return reply.status(400).send({ error: "entrypoint not allowed for runtime", runtime: nextRuntime });
@@ -475,12 +591,53 @@ export async function agentPublicRoutes(app: FastifyInstance) {
           runtime: nextRuntime,
           model: finalModel,
           ...(nextEntrypoint ? { entrypoint: nextEntrypoint } : {}),
+          ...(nextPermissionMode ? { permissionMode: nextPermissionMode } : {}),
+          ...(nextProjectDir ? { projectDir: nextProjectDir } : {}),
+          ...(nextAddDirs ? { addDirs: nextAddDirs } : {}),
         }),
       );
+      // P0-1：生效档位变化（undefined ≡ whitelist）记一条审计事件，随 UPDATE 同事务提交
+      const prevMode = prevRp.permissionMode ?? "whitelist";
+      const nextMode = nextPermissionMode ?? "whitelist";
+      if (prevMode !== nextMode) pmChange = { from: prevMode, to: nextMode };
+      // P0-3：目录变化同事务另一条审计（与 permission_mode 事件共用一个 tx）
+      const prevDirs = { projectDir: prevRp.projectDir ?? null, addDirs: prevRp.addDirs ?? null };
+      const nextDirs = { projectDir: nextProjectDir ?? null, addDirs: nextAddDirs ?? null };
+      if (JSON.stringify(prevDirs) !== JSON.stringify(nextDirs)) dirChange = { from: prevDirs, to: nextDirs };
     }
     if (sets.length === 0) return reply.status(400).send({ error: "no fields" });
     params.push(agentId);
-    const r = await app.pg.query(`UPDATE agents SET ${sets.join(", ")} WHERE id = $${p} RETURNING *`, params);
+    const updateSql = `UPDATE agents SET ${sets.join(", ")} WHERE id = $${p} RETURNING *`;
+    // P0-1/P0-3：profile 键实际变化时 UPDATE + 审计事件一个事务提交；无变化走原有裸 UPDATE
+    const r =
+      pmChange || dirChange
+        ? await app.pg.transaction(async (tx: any) => {
+            const ur = await tx.query(updateSql, params);
+            if (ur.rows.length) {
+              if (pmChange) {
+                await appendEvent(tx, {
+                  actorId: req.user.sub,
+                  actorType: "human",
+                  verb: "agent.permission_mode.change",
+                  objectType: "agent",
+                  objectId: agentId,
+                  payload: { name: ur.rows[0].name, from: pmChange!.from, to: pmChange!.to },
+                });
+              }
+              if (dirChange) {
+                await appendEvent(tx, {
+                  actorId: req.user.sub,
+                  actorType: "human",
+                  verb: "agent.project_dir.change",
+                  objectType: "agent",
+                  objectId: agentId,
+                  payload: { name: ur.rows[0].name, from: dirChange!.from, to: dirChange!.to },
+                });
+              }
+            }
+            return ur;
+          })
+        : await app.pg.query(updateSql, params);
     if (r.rows.length === 0) return reply.status(404).send({ error: "agent not found" });
 
     const agent = r.rows[0] as any;
@@ -510,6 +667,9 @@ export async function agentPublicRoutes(app: FastifyInstance) {
           runtime: rp.runtime,
           model: rp.model,
           ...(rp.entrypoint ? { entrypoint: rp.entrypoint } : {}),
+          ...(rp.permissionMode ? { permissionMode: rp.permissionMode } : {}),
+          ...(rp.projectDir ? { projectDir: rp.projectDir } : {}),
+          ...(rp.addDirs ? { addDirs: rp.addDirs } : {}),
         },
       });
     }

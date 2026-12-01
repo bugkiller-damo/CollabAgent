@@ -51,8 +51,23 @@ export function handleAgentStart(ctx: HandlerContext, msg: StartMsg): void {
     console.log("[Daemon] agent:start without name, ignored");
     return;
   }
+  // P0-1：权限档位与 runtime/entrypoint 同属 profile——flat 字段优先于
+  // runtime_profile 嵌套；PATCH 清档（键缺失）经权威覆盖回落 undefined。
+  const permissionMode =
+    config.permissionMode ?? config.runtime_profile?.permissionMode ?? agent?.runtime_profile?.permissionMode;
+  // P0-3：projectDir/addDirs 同属 profile 权威面（flat 优先于嵌套）
+  const projectDir = config.projectDir ?? config.runtime_profile?.projectDir ?? agent?.runtime_profile?.projectDir;
+  const addDirs = config.addDirs ?? config.runtime_profile?.addDirs ?? agent?.runtime_profile?.addDirs;
   const info: AgentRegistrationInfo = { displayName, description, model };
-  const profileTouched = runtimeCandidates.length > 0 || entrypointCandidates.length > 0;
+  const profileTouched =
+    runtimeCandidates.length > 0 ||
+    entrypointCandidates.length > 0 ||
+    permissionMode !== undefined ||
+    projectDir !== undefined ||
+    addDirs !== undefined;
+  info.permissionMode = permissionMode;
+  info.projectDir = projectDir;
+  info.addDirs = addDirs;
   if (runtime !== undefined) info.runtime = runtime;
   if (entrypoint !== undefined) info.entrypoint = entrypoint;
   if (profileTouched) info.runtimeProfileError = runtimeProfileError;

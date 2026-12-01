@@ -144,6 +144,10 @@ const createClaudeOneshotSession = (
             }
           },
           options.model,
+          options.permissionMode,
+          options.mcpConfigFile,
+          options.addDirs,
+          options.effort,
         );
         return result.sessionId ? { sessionRef: result.sessionId } : {};
       } finally {
@@ -173,6 +177,12 @@ export const createClaudeRuntimeDriver = (): AgentRuntimeDriver => {
         env: options.env,
         label: options.label,
         model: options.model,
+        // P0-1：生效权限档位（undefined = whitelist 语义，argv 不变）
+        permissionMode: options.permissionMode,
+        // P0-3：MCP/目录/effort 注入（P0-3 起 .mcp.json 改写经 --mcp-config）
+        mcpConfigFile: options.mcpConfigFile,
+        addDirs: options.addDirs,
+        effort: options.effort,
         // A2：温启动——resumeSessionRef → --resume（来源 daemon-agent-sessions.json）
         resumeSessionId: options.resumeSessionRef,
         onResumeFailed: options.onResumeFailed,

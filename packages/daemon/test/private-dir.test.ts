@@ -1,12 +1,17 @@
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { slockDir } from "../src/private-dir.js";
 
 /**
  * H6：`.slock` 状态树根解析——默认 cwd/.slock，`SLOCK_STATE_DIR` 整体搬迁。
+ * P0-1：setup-env 为测试隔离注入 SLOCK_STATE_DIR——本文件测「未设」语义，
+ * beforeEach 先清掉再继续（也是「除非测试显式覆盖」的用例）。
  */
 describe("slockDir", () => {
+  beforeEach(() => {
+    delete process.env.SLOCK_STATE_DIR;
+  });
   afterEach(() => {
     delete process.env.SLOCK_STATE_DIR;
   });

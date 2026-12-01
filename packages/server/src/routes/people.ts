@@ -1,4 +1,5 @@
-import { agentListFields, normalizeRuntimeId } from "@collabagent/shared";
+import type { ClaudePermissionMode } from "@collabagent/shared";
+import { agentListFields, normalizeRuntimeId, parseClaudePermissionMode } from "@collabagent/shared";
 import type { FastifyInstance } from "fastify";
 import { canAccessChannel } from "../lib/access.js";
 import { computerOnlineFor } from "../lib/agent-duty.js";
@@ -11,16 +12,51 @@ import { isServerMember, resolveTenant } from "../lib/tenant.js";
 const CHANNELS_PREVIEW = 8;
 const CHANNELS_ALL = 200;
 
-function parseRuntimeProfile(v: unknown): { runtime?: string; model?: string; entrypoint?: string } {
+function parseRuntimeProfile(v: unknown): {
+  runtime?: string;
+  model?: string;
+  entrypoint?: string;
+  permissionMode?: ClaudePermissionMode;
+  projectDir?: string;
+  addDirs?: string[];
+} {
   if (!v) return {};
-  if (typeof v === "string") {
-    try {
-      return JSON.parse(v);
-    } catch {
-      return {};
-    }
+  const rp = (
+    typeof v === "string"
+      ? (() => {
+          try {
+            return JSON.parse(v);
+          } catch {
+            return {};
+          }
+        })()
+      : v
+  ) as {
+    runtime?: string;
+    model?: string;
+    entrypoint?: string;
+    permissionMode?: unknown;
+    projectDir?: unknown;
+    addDirs?: unknown;
+  };
+  const pm = parseClaudePermissionMode(rp.permissionMode);
+  if (pm === undefined) delete rp.permissionMode;
+  else rp.permissionMode = pm;
+  if (typeof rp.projectDir !== "string" || !rp.projectDir) delete rp.projectDir;
+  if (Array.isArray(rp.addDirs)) {
+    rp.addDirs = rp.addDirs.filter((x): x is string => typeof x === "string" && x.length > 0);
+    if (!(rp.addDirs as string[]).length) delete rp.addDirs;
+  } else {
+    delete rp.addDirs;
   }
-  return v as { runtime?: string; model?: string; entrypoint?: string };
+  return rp as {
+    runtime?: string;
+    model?: string;
+    entrypoint?: string;
+    permissionMode?: ClaudePermissionMode;
+    projectDir?: string;
+    addDirs?: string[];
+  };
 }
 
 function iso(v: unknown): string | null {
@@ -219,6 +255,9 @@ export async function peopleRoutes(app: FastifyInstance) {
     let runtime: string | undefined;
     let model: string | undefined;
     let entrypoint: string | undefined;
+    let permissionMode: ClaudePermissionMode | undefined;
+    let projectDir: string | undefined;
+    let addDirs: string[] | undefined;
     let isOnline: boolean | undefined;
     let duty: "on" | "off" | undefined;
     let presence: ReturnType<typeof agentListFields>["presence"] | undefined;
@@ -292,6 +331,9 @@ export async function peopleRoutes(app: FastifyInstance) {
       runtime = normalizeRuntimeId(rp.runtime) || "claude";
       model = rp.model || "sonnet";
       entrypoint = rp.entrypoint;
+      permissionMode = rp.permissionMode;
+      projectDir = rp.projectDir;
+      addDirs = rp.addDirs;
 
       // 计算机解析：绑定机优先，其次属主在同 server 的任一机器行（与列表 LATERAL 同口径）
       const comp = await app.pg.query<{
@@ -456,6 +498,9 @@ export async function peopleRoutes(app: FastifyInstance) {
             runtime,
             model,
             entrypoint,
+            permissionMode,
+            // P0-3：路径是机主隐私——仅 agent owner 可见
+            ...(ownedByMe ? { projectDir, addDirs } : {}),
             isOnline,
             duty,
             presence,

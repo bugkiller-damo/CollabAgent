@@ -93,6 +93,21 @@ describe("parseWsToDaemonMessage", () => {
     expect(bad && bad.type === "agent:start" && bad.config?.runtime_profile).toBeUndefined();
   });
 
+  it("P0-1：agent:start 归一化 permissionMode（flat + runtime_profile 嵌套；非法值丢弃）", () => {
+    const msg = parseWsToDaemonMessage({
+      type: "agent:start",
+      config: { permissionMode: "full", runtime_profile: { permissionMode: "whitelist", model: "haiku" } },
+    });
+    expect(msg && msg.type === "agent:start" && msg.config?.permissionMode).toBe("full");
+    expect(msg && msg.type === "agent:start" && msg.config?.runtime_profile?.permissionMode).toBe("whitelist");
+    const bad = parseWsToDaemonMessage({
+      type: "agent:start",
+      config: { permissionMode: "bogus", runtime_profile: { permissionMode: 42 } },
+    });
+    expect(bad && bad.type === "agent:start" && bad.config?.permissionMode).toBeUndefined();
+    expect(bad && bad.type === "agent:start" && bad.config?.runtime_profile?.permissionMode).toBeUndefined();
+  });
+
   it("parses reminder.fire / agent:duty / ping; drops unknown type", () => {
     expect(
       parseWsToDaemonMessage({
@@ -217,4 +232,17 @@ describe("errMessage", () => {
     expect(errMessage("x")).toBe("x");
     expect(errMessage(12)).toBe("12");
   });
+});
+
+it("P0-3：agent:start 归一化 projectDir/addDirs（flat + 嵌套；非法类型丢弃）", () => {
+  const msg = parseWsToDaemonMessage({
+    type: "agent:start",
+    config: { projectDir: "D:/p", addDirs: ["D:/a", 7], runtime_profile: { projectDir: "D:/n" } },
+  });
+  expect(msg && msg.type === "agent:start" && msg.config?.projectDir).toBe("D:/p");
+  expect(msg && msg.type === "agent:start" && msg.config?.addDirs).toEqual(["D:/a"]);
+  expect(msg && msg.type === "agent:start" && msg.config?.runtime_profile?.projectDir).toBe("D:/n");
+  const bad = parseWsToDaemonMessage({ type: "agent:start", config: { projectDir: 42, addDirs: "x" } });
+  expect(bad && bad.type === "agent:start" && bad.config?.projectDir).toBeUndefined();
+  expect(bad && bad.type === "agent:start" && bad.config?.addDirs).toBeUndefined();
 });

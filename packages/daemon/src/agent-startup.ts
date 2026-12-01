@@ -77,9 +77,13 @@ export function writeSystemPromptFile(
   autonomous: boolean,
   info: { displayName?: string; description?: string },
   dispatchContext?: DispatchContext | null,
+  /** P0-3：projectDir 生效时系统提示切项目目录模式（relay prompt 不适用） */
+  dirs?: { projectDir?: string; workspacePath?: string },
 ): string {
   const identity = { name: agentName, displayName: info.displayName, description: info.description };
-  const prompt = autonomous ? generateSystemPrompt(identity, dispatchContext) : generateRelaySystemPrompt(identity);
+  const prompt = autonomous
+    ? generateSystemPrompt(identity, dispatchContext, dirs)
+    : generateRelaySystemPrompt(identity);
   const dir = slockDir();
   mkdirPrivateSync(dir);
   const file = join(dir, `sysprompt-${safeAgentDirName(agentName)}.md`);

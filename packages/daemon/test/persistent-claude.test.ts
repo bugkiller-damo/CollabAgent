@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
 
 import { spawn } from "node:child_process";
+import { discoverClaudeMcpServerNames } from "../src/claude-user-mcp.js";
 import { PersistentClaude, type PersistentClaudeOpts } from "../src/drivers/persistent-claude.js";
 
 /**
@@ -493,6 +494,95 @@ describe("PersistentClaude", () => {
     expect(spawnArgvText(1)).toContain(SID2);
     emitLine(lastProc(), { type: "result" });
     await expect(p3).resolves.toBeUndefined();
+    d.stop();
+  });
+});
+
+describe("PersistentClaude P0-1 permissionMode", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    procs = [];
+    drivers = [];
+    spawnMock.mockReset();
+    spawnMock.mockImplementation(() => {
+      const p = new FakeProc();
+      procs.push(p);
+      return p as never;
+    });
+  });
+  afterEach(() => {
+    for (const d of drivers) d.stop();
+    vi.restoreAllMocks();
+  });
+
+  it("full 档 argv = bypassPermissions 组合，不带 --allowedTools", async () => {
+    const d = makeDriver({ permissionMode: "full" });
+    const p1 = d.send("m1");
+    await flush(20);
+    const argv = spawnArgvText();
+    expect(argv).toContain("--permission-mode");
+    expect(argv).toContain("bypassPermissions");
+    expect(argv).toContain("--allow-dangerously-skip-permissions");
+    expect(argv).not.toContain("--allowedTools");
+    emitLine(lastProc(), { type: "result" });
+    await expect(p1).resolves.toBeUndefined();
+  });
+
+  it("init.mcp_servers 落学习缓存 + whitelist 档 warn 未放行前缀", async () => {
+    const d = makeDriver();
+    const p1 = d.send("m1");
+    await flush(20);
+    emitLine(lastProc(), {
+      type: "system",
+      subtype: "init",
+      session_id: "s-init",
+      permissionMode: "default",
+      mcp_servers: [{ name: "plugin:p01-probe:x", status: "pending" }],
+    });
+    // 学习缓存已含 → 下次 spawn 的 discover 能看到
+    expect(discoverClaudeMcpServerNames()).toContain("plugin:p01-probe:x");
+    const warns = (console.warn as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+    expect(warns.some((w) => w.includes("will be allowed from next spawn"))).toBe(true);
+    expect(warns.some((w) => w.includes("init permissionMode=default"))).toBe(false); // info 走 console.log
+    const logs = (console.log as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+    expect(logs.some((l) => l.includes("init permissionMode=default"))).toBe(true);
+    emitLine(lastProc(), { type: "result" });
+    await expect(p1).resolves.toBeUndefined();
+  });
+});
+
+describe("P0-3：spawn argv 旗标注入", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    procs = [];
+    spawnMock.mockReset();
+    spawnMock.mockImplementation(() => {
+      const p = new FakeProc();
+      procs.push(p);
+      return p as unknown as ReturnType<typeof spawn>;
+    });
+  });
+  it("--effort/--mcp-config/--add-dir 全进 argv", async () => {
+    const d = new PersistentClaude({
+      cwd: "/ws",
+      env: {},
+      permissionMode: "whitelist",
+      mcpConfigFile: "/mcp/a.json",
+      addDirs: ["/d1", "/d2"],
+      effort: "xhigh",
+      startupDelayMs: 1,
+    });
+    void d.send("m1").catch(() => {});
+    await flush(30);
+    const a = spawnArgvText(0);
+    // = 形式（探针验证过的写法）：variadic 旗标不会吞后续参数
+    expect(a).toContain("--effort xhigh");
+    expect(a).toContain("--mcp-config=/mcp/a.json");
+    expect(a).toContain("--add-dir=/d1");
+    expect(a).toContain("--add-dir=/d2");
     d.stop();
   });
 });

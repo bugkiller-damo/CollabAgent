@@ -1,3 +1,4 @@
+import { parseClaudePermissionMode } from "@collabagent/shared";
 import type { ICostTracker } from "./agent-cost-tracker.js";
 import { createLazyAgentManager } from "./agent-manager-lazy.js";
 import { createObservationBus, type ObservationBus } from "./agent-observation.js";
@@ -736,6 +737,12 @@ export const createAgentRuntime = (
         model: info.model ?? prev?.model,
         runtime: profileAuthoritative ? info.runtime : (info.runtime ?? prev?.runtime),
         entrypoint: profileAuthoritative ? info.entrypoint : (info.entrypoint ?? prev?.entrypoint),
+        // P0-1：档位同属 profile 权威面——PATCH 清档（键缺失）要覆盖掉存量 "full"，
+        // 非 profile 消息（仅改 description 等）则保留旧值不抖动。
+        permissionMode: profileAuthoritative ? info.permissionMode : (info.permissionMode ?? prev?.permissionMode),
+        // P0-3：projectDir/addDirs 同属 profile 权威面——清档（键缺失）覆盖存量
+        projectDir: profileAuthoritative ? info.projectDir : (info.projectDir ?? prev?.projectDir),
+        addDirs: profileAuthoritative ? info.addDirs : (info.addDirs ?? prev?.addDirs),
         runtimeProfileError: profileAuthoritative ? info.runtimeProfileError : prev?.runtimeProfileError,
       });
       // Phase 1：runtime/entrypoint/model/manifest 修订变化 → 旧会话/续接 id 失效
@@ -811,12 +818,20 @@ export const createAgentRuntime = (
               : typeof rowProfile?.entrypoint === "string"
                 ? rowProfile.entrypoint
                 : undefined;
+          const rowPermissionMode = rowProfile ? parseClaudePermissionMode(rowProfile.permissionMode) : undefined;
+          const rowProjectDir = typeof rowProfile?.projectDir === "string" ? rowProfile.projectDir : undefined;
+          const rowAddDirs = Array.isArray(rowProfile?.addDirs)
+            ? rowProfile.addDirs.filter((x): x is string => typeof x === "string")
+            : undefined;
           agentInfo.set(name, {
             displayName: typeof row.display_name === "string" ? row.display_name : undefined,
             description: typeof row.description === "string" ? row.description : undefined,
             model: typeof row.model === "string" ? row.model : undefined,
             ...(rowRuntime ? { runtime: rowRuntime } : {}),
             ...(rowEntrypoint ? { entrypoint: rowEntrypoint } : {}),
+            ...(rowPermissionMode ? { permissionMode: rowPermissionMode } : {}),
+            ...(rowProjectDir ? { projectDir: rowProjectDir } : {}),
+            ...(rowAddDirs?.length ? { addDirs: rowAddDirs } : {}),
           });
           if (!agentDrivers.has(name)) {
             console.log(

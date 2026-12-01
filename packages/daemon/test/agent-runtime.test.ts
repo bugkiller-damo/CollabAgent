@@ -89,6 +89,17 @@ describe("agent-runtime 注册表与 mention 解析", () => {
     expect(runtime.getAgentInfo(A)?.runtimeProfileError).toBeNull();
   });
 
+  it("P0-1：permissionMode 进 agentInfo；权威 profile 缺键清掉存量 full", () => {
+    runtime.registerAgent(A_ID, A, { permissionMode: "full", runtimeProfileError: null });
+    expect(runtime.getAgentInfo(A)?.permissionMode).toBe("full");
+    // 非权威消息（仅 metadata 字段）保留旧值不抖动
+    runtime.registerAgent(A_ID, A, { description: "x" });
+    expect(runtime.getAgentInfo(A)?.permissionMode).toBe("full");
+    // 权威 profile（PATCH 清档后重推，permissionMode 键缺席）→ 回落 undefined
+    runtime.registerAgent(A_ID, A, { runtime: "claude", runtimeProfileError: null });
+    expect(runtime.getAgentInfo(A)?.permissionMode).toBeUndefined();
+  });
+
   it("register 后状态为 idle；getAgentState 对未知 agent 返回 undefined", () => {
     expect(runtime.getAgentState(A)).toBeUndefined();
     runtime.registerAgent(A_ID, A, {});

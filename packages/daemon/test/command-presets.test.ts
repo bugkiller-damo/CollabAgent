@@ -1,10 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
 import {
   COMMAND_PRESETS,
   DEFAULT_AGENT_ALLOWED_TOOLS,
   getClaudePermissionArgs,
   getCommandPreset,
   renderResumeArgs,
+  resolveClaudePermissionMode,
 } from "../src/command-presets.js";
 import { DispatchError } from "../src/errors.js";
 
@@ -56,7 +60,98 @@ describe("command-presets", () => {
       ]) {
         expect(joined).toContain(tool);
       }
+      // P0-1：默认集合扩进 2.1.274 实测的新工具名
+      for (const tool of ["Skill", "TaskOutput", "TaskStop", "WaitForMcpServers"]) {
+        expect(joined).toContain(tool);
+      }
       expect(joined).not.toContain("--dangerously-skip-permissions");
+    });
+
+    it("P0-1：full 档输出 bypassPermissions 组合，不带 --allowedTools", () => {
+      delete process.env.SLOCK_AGENT_ALLOWED_TOOLS;
+      expect(getClaudePermissionArgs({ mode: "full" })).toEqual([
+        "--permission-mode",
+        "bypassPermissions",
+        "--allow-dangerously-skip-permissions",
+      ]);
+    });
+
+    it("P0-1：SLOCK_AGENT_DISALLOWED_TOOLS 在 whitelist 与 full 两档都追加", () => {
+      process.env.SLOCK_AGENT_DISALLOWED_TOOLS = "Write,Edit";
+      try {
+        expect(getClaudePermissionArgs()).toEqual([
+          `--allowedTools=${DEFAULT_AGENT_ALLOWED_TOOLS}`,
+          "--disallowedTools=Write,Edit",
+        ]);
+        expect(getClaudePermissionArgs({ mode: "full" })).toEqual([
+          "--permission-mode",
+          "bypassPermissions",
+          "--allow-dangerously-skip-permissions",
+          "--disallowedTools=Write,Edit",
+        ]);
+      } finally {
+        delete process.env.SLOCK_AGENT_DISALLOWED_TOOLS;
+      }
+    });
+
+    it("P0-1：CLAUDE_CONFIG_DIR 的 mcpServers 前缀并进白名单（对象形态 + 项目级）", () => {
+      const dir = mkdtempSync(join(tmpdir(), "slock-mcp-cfg-"));
+      mkdirSync(dir, { recursive: true });
+      const cwd = "C:\\work\\proj";
+      writeFileSync(
+        join(dir, ".claude.json"),
+        JSON.stringify({
+          mcpServers: { "my-server": {}, "plugin:ecc:chrome-devtools": {} },
+          projects: { [cwd.toLowerCase()]: { mcpServers: { "proj-srv": {} } } },
+        }),
+      );
+      process.env.CLAUDE_CONFIG_DIR = dir;
+      try {
+        const args = getClaudePermissionArgs({ cwd });
+        expect(args).toHaveLength(1);
+        const list = args[0]!;
+        expect(list).toContain("mcp__my-server");
+        expect(list).toContain("mcp__plugin_ecc_chrome-devtools");
+        // 项目键按 `\`→`/` + 大小写不敏感匹配
+        expect(list).toContain("mcp__proj-srv");
+        // slock 不重复（默认名单已有 mcp__slock）
+        expect(list.match(/mcp__slock/g)).toHaveLength(1);
+      } finally {
+        delete process.env.CLAUDE_CONFIG_DIR;
+      }
+    });
+
+    it("P0-1：mcpServers 数组形态按 .name 取；SLOCK_AGENT_ALLOW_USER_MCP=0 不并前缀", () => {
+      const dir = mkdtempSync(join(tmpdir(), "slock-mcp-arr-"));
+      writeFileSync(join(dir, ".claude.json"), JSON.stringify({ mcpServers: [{ name: "arr-srv" }] }));
+      process.env.CLAUDE_CONFIG_DIR = dir;
+      try {
+        expect(getClaudePermissionArgs()[0]).toContain("mcp__arr-srv");
+        process.env.SLOCK_AGENT_ALLOW_USER_MCP = "0";
+        expect(getClaudePermissionArgs()[0]).not.toContain("mcp__arr-srv");
+      } finally {
+        delete process.env.CLAUDE_CONFIG_DIR;
+        delete process.env.SLOCK_AGENT_ALLOW_USER_MCP;
+      }
+    });
+
+    it("resolveClaudePermissionMode：未请求时吃 env 默认；host 回落 whitelist 且只 warn 一次", () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        delete process.env.SLOCK_CLAUDE_PERMISSION_PROFILE;
+        expect(resolveClaudePermissionMode(undefined)).toBe("whitelist");
+        process.env.SLOCK_CLAUDE_PERMISSION_PROFILE = "full";
+        expect(resolveClaudePermissionMode(undefined)).toBe("full");
+        expect(resolveClaudePermissionMode("whitelist")).toBe("whitelist");
+        delete process.env.SLOCK_CLAUDE_PERMISSION_PROFILE;
+        expect(resolveClaudePermissionMode("host")).toBe("whitelist");
+        resolveClaudePermissionMode("host");
+        const hostWarns = warn.mock.calls.filter((c) => String(c[0]).includes("P0-2"));
+        expect(hostWarns.length).toBeLessThanOrEqual(1);
+      } finally {
+        warn.mockRestore();
+        delete process.env.SLOCK_CLAUDE_PERMISSION_PROFILE;
+      }
     });
 
     it("SLOCK_AGENT_ALLOWED_TOOLS 覆盖默认集合", () => {

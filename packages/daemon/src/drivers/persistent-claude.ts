@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { applyAgentEnv } from "../agent-env-whitelist.js";
 import { isValidSessionId } from "../agent-sessions.js";
 import { asClaudeStreamEvent, type ClaudeStreamEvent } from "../claude-stream.js";
+import { recordObservedMcpServers } from "../claude-user-mcp.js";
 import { getClaudePermissionArgs } from "../command-presets.js";
 import { resolveClaudeBinary } from "../command-resolver.js";
 import { loadDaemonEnv } from "../config.js";
@@ -34,6 +35,14 @@ export interface PersistentClaudeOpts {
   label?: string; // 日志用
   /** A1.1：runtime_profile.model（web 端 sonnet/opus/haiku 选择）→ --model */
   model?: string;
+  /** P0-1：生效权限档位（undefined/whitelist = --allowedTools；full = bypassPermissions） */
+  permissionMode?: "whitelist" | "full";
+  /** P0-3：`--mcp-config` 文件路径（slockDir()/mcp/<agent>.json；不写 cwd .mcp.json） */
+  mcpConfigFile?: string;
+  /** P0-3：`--add-dir` 目录列表（扩展读侧 working-dir 范围） */
+  addDirs?: string[];
+  /** G7：`--effort` 每 spawn 都带（settings.local.json 写一次的旧通道已废） */
+  effort?: string;
   /**
    * A2：会话续接——首次 spawn 时带 `--resume <id>` 的 stream-json session_id
    *（来自 daemon-agent-sessions.json）。进程在 resumeGraceMs 内退出、或首个
@@ -126,6 +135,34 @@ export class PersistentClaude {
     return `[Persistent${this.opts.label ? " " + this.opts.label : ""}]`;
   }
 
+  /**
+   * P0-1：init 事件观察——记录生效 permissionMode；mcp_servers 里的 plugin
+   * server 永远不进 ~/.claude.json，这里是唯一信源。新观察到的名字落学习
+   * 缓存（下一轮 spawn 才进白名单）；本轮 spawn 的 argv 已定，whitelist 档
+   * 对未放行前缀打 warn；allowUserMcp=0 只记日志不并名单（缓存仍记）。
+   */
+  private observeInit(ev: { permissionMode?: unknown; mcp_servers?: unknown }): void {
+    if (typeof ev.permissionMode === "string") {
+      console.log(`${this.tag()} init permissionMode=${ev.permissionMode}`);
+    }
+    if (!Array.isArray(ev.mcp_servers)) return;
+    const names = ev.mcp_servers
+      .map((s) => (s && typeof s === "object" ? (s as { name?: unknown }).name : undefined))
+      .filter((n): n is string => typeof n === "string" && n.length > 0);
+    if (names.length === 0) return;
+    const fresh = recordObservedMcpServers(names);
+    if (this.opts.permissionMode === "full") return;
+    if (!loadDaemonEnv().allowUserMcp) {
+      console.warn(`${this.tag()} MCP servers denied by allowUserMcp=0: ${names.join(", ")}`);
+      return;
+    }
+    if (fresh.length > 0) {
+      console.warn(
+        `${this.tag()} MCP servers not allowed in this session (will be allowed from next spawn): ${fresh.join(", ")}`,
+      );
+    }
+  }
+
   private isCurrent(proc: ChildProcess, gen: number): boolean {
     return this.proc === proc && this.procGen === gen;
   }
@@ -140,14 +177,25 @@ export class PersistentClaude {
   private spawnProc(): boolean {
     const cmd = resolveClaudeBinary();
     // O12：显式工具白名单替代 --dangerously-skip-permissions（见 command-presets.ts）
+    // P0-1：full 档换 bypassPermissions；whitelist 档按 cwd 并用户 MCP 前缀。
+    if (this.opts.permissionMode === "full") {
+      console.warn(
+        `${this.tag()} WARNING: permission profile FULL (--permission-mode bypassPermissions): agent can run any tool with the machine owner's privileges`,
+      );
+    }
     const args = [
       "--input-format",
       "stream-json",
       "--output-format",
       "stream-json",
       "--verbose",
-      ...getClaudePermissionArgs(),
+      ...getClaudePermissionArgs({ mode: this.opts.permissionMode, cwd: this.opts.cwd }),
     ];
+    // P0-3/G7：MCP/目录/effort 走旗标注入，不落 cwd 文件（2.1.274 实机：
+    // --mcp-config 免信任连接、--add-dir 扩展读侧范围、--effort 五值全收）
+    if (this.opts.mcpConfigFile) args.push(`--mcp-config=${this.opts.mcpConfigFile}`);
+    for (const d of this.opts.addDirs ?? []) args.push(`--add-dir=${d}`);
+    if (this.opts.effort) args.push("--effort", this.opts.effort);
     // A1.1：沿用 agent-runtime-spawn.ts 的保守校验，防注入/坏值。
     const configuredModel = this.opts.model;
     if (configuredModel && /^[a-z0-9._-]+$/i.test(configuredModel)) {
@@ -512,6 +560,15 @@ export class PersistentClaude {
               }
             }
             this.sessionId = ev.session_id;
+          }
+          // P0-1：init 观察——学到 permissionMode + mcp_servers（plugin server 只在这
+          // 出现，落学习缓存后下次 spawn 自动进白名单）。旁路性质，全 try/catch。
+          if (ev.type === "system" && (ev as { subtype?: string }).subtype === "init") {
+            try {
+              this.observeInit(ev as { permissionMode?: unknown; mcp_servers?: unknown });
+            } catch {
+              /* 观察旁路不影响主链路 */
+            }
           }
           if (this.opts.onStreamEvent) {
             try {
