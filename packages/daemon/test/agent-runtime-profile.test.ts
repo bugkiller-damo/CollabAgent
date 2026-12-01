@@ -237,10 +237,13 @@ describe("P0-1 permissionMode", () => {
     expect(full.identity).not.toBe(base.identity);
   });
 
-  it("host → 回落 whitelist（P0-2 未落地），identity 同基线", () => {
+  it("P0-2：host → permissionMode=host，identity 与 whitelist/full 均不同", () => {
+    const base = resolveAgentRuntimeProfile({}, manifest());
+    const full = resolveAgentRuntimeProfile({ permissionMode: "full" }, manifest());
     const host = resolveAgentRuntimeProfile({ permissionMode: "host" }, manifest());
-    expect(host.permissionMode).toBe("whitelist");
-    expect(host.identity).toBe(resolveAgentRuntimeProfile({}, manifest()).identity);
+    expect(host.permissionMode).toBe("host");
+    expect(host.identity).not.toBe(base.identity);
+    expect(host.identity).not.toBe(full.identity);
   });
 
   it("env 默认档 SLOCK_CLAUDE_PERMISSION_PROFILE=full 在未显式请求时生效", () => {

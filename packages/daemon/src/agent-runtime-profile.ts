@@ -38,8 +38,8 @@ export interface ResolvedAgentRuntimeProfile {
   mcpToolAllowlist?: string[];
   /** WP2：manifest 条目的平台提示档位（缺省 neutral）——identity 不改（revision 已含） */
   promptProfile?: "neutral" | "agentic" | "none";
-  /** P0-1：claude 生效权限档位（仅 claude runtime 设置；host 已回落 whitelist） */
-  permissionMode?: "whitelist" | "full";
+  /** P0-1/P0-2：claude 生效权限档位（仅 claude runtime 设置：whitelist|host|full） */
+  permissionMode?: ClaudePermissionMode;
   /** P0-3：claude 专属——请求的 projectDir/addDirs 原值（有效性 spawn 时 resolve） */
   projectDir?: string;
   addDirs?: string[];
@@ -132,8 +132,8 @@ export function resolveAgentRuntimeProfile(
         "Runtime claude does not accept an entrypoint",
       );
     }
-    // P0-1：whitelist 档保持既有 identity 逐字节不变（不重建会话）；
-    // full 把 "perm:full" 并进 identity——argv 变化需要新的 warm process。
+    // P0-1/P0-2：whitelist 档保持既有 identity 逐字节不变（不重建会话）；
+    // full / host 把 "perm:full" / "perm:host" 并进 identity——argv 变化需要新的 warm process。
     const permissionMode = resolveClaudePermissionMode(info.permissionMode);
     // P0-3：projectDir/addDirs 是 argv 级参数——变化必须换 warm process。
     // 无目录设置时 identity 与之前逐字节一致（不重建会话）。
@@ -141,6 +141,7 @@ export function resolveAgentRuntimeProfile(
     const addDirs = info.addDirs?.map((d) => d.trim()).filter(Boolean);
     const identityParts: Array<string | undefined> = [runtime, requestedModel];
     if (permissionMode === "full") identityParts.push("perm:full");
+    else if (permissionMode === "host") identityParts.push("perm:host");
     if (projectDir || addDirs?.length) {
       identityParts.push(`proj:${projectDir ?? ""}`);
       identityParts.push(`add:${[...(addDirs ?? [])].sort().join("|")}`);

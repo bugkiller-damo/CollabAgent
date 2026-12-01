@@ -19,6 +19,9 @@ const { FakePersistentClaude, claudePrintMock, claudePrintImpl } = vi.hoisted(()
     }
     opts: any;
     sent: string[] = [];
+    resolvedControls: Array<{ id: string; decision: unknown }> = [];
+    dismissedMessages: Array<string | undefined> = [];
+    nextOutcome: { cancelled?: boolean } = {};
     alive = true;
     stopped = false;
     constructor(opts: unknown) {
@@ -26,12 +29,31 @@ const { FakePersistentClaude, claudePrintMock, claudePrintImpl } = vi.hoisted(()
       FakePersistentClaude.instances.push(this);
     }
     send(text: string): Promise<void> {
+      return this.sendTurn(text).then(() => undefined);
+    }
+    sendTurn(text: string): Promise<{ cancelled?: boolean }> {
       this.sent.push(text);
-      return Promise.resolve();
+      return Promise.resolve(this.nextOutcome);
+    }
+    resolveControl(id: string, decision: unknown): boolean {
+      this.resolvedControls.push({ id, decision });
+      this.opts.onControlCleared?.(id, "resolved");
+      return true;
+    }
+    dismissControls(msg?: string): boolean {
+      this.dismissedMessages.push(msg);
+      return true;
+    }
+    cancelTurn(): Promise<"cancelled" | "killed" | "idle"> {
+      return Promise.resolve("cancelled");
     }
     /** 测试辅助：模拟一条原始 stream-json 事件到达 */
-    emit(ev: unknown): void {
-      this.opts.onStreamEvent?.(ev);
+    emit(ev: unknown, meta?: { turnCancelled?: boolean }): void {
+      this.opts.onStreamEvent?.(ev, meta);
+    }
+    /** 测试辅助：模拟收到一条 CLI `control_request` */
+    emitControl(req: unknown): void {
+      this.opts.onControlRequest?.(req);
     }
     stop(): void {
       this.stopped = true;
@@ -58,7 +80,12 @@ const { FakePersistentClaude, claudePrintMock, claudePrintImpl } = vi.hoisted(()
 vi.mock("../src/drivers/persistent-claude.js", () => ({ PersistentClaude: FakePersistentClaude }));
 vi.mock("../src/claude-print.js", () => ({ claudePrint: claudePrintMock }));
 
-import { createClaudeEventNormalizer, createClaudeRuntimeDriver } from "../src/drivers/claude-runtime.js";
+import {
+  createClaudeEventNormalizer,
+  createClaudeRuntimeDriver,
+  formatClaudeControlPrompt,
+  mapSarpDecisionToClaudeControl,
+} from "../src/drivers/claude-runtime.js";
 
 const openOpts = (overrides: Record<string, unknown> = {}) => ({
   agentName: "alice",
@@ -397,5 +424,135 @@ describe("createClaudeRuntimeDriver", () => {
     expect(claudePrintMock.mock.calls[0]![8]).toBe("/mcp/a.json");
     expect(claudePrintMock.mock.calls[0]![9]).toEqual(["/d1"]);
     expect(claudePrintMock.mock.calls[0]![10]).toBe("max");
+  });
+
+  it("P0-2：normalizer 在 turnCancelled=true 时将 error_during_execution 映射为 status='cancelled'", () => {
+    const n = createClaudeEventNormalizer();
+    const cancelled = n.normalize(
+      "alice",
+      { type: "result", subtype: "error_during_execution", is_error: true, total_cost_usd: 0.01 },
+      { turnCancelled: true },
+    );
+    expect(cancelled[0]).toMatchObject({ type: "turn.end", status: "cancelled", subtype: "error_during_execution" });
+
+    const normalErr = n.normalize("alice", {
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      total_cost_usd: 0.02,
+    });
+    expect(normalErr[0]).toMatchObject({ type: "turn.end", status: "error" });
+  });
+
+  it("P0-2：formatClaudeControlPrompt & mapSarpDecisionToClaudeControl 覆盖常规工具与 AskUserQuestion", () => {
+    const writeReq = {
+      requestId: "r-w",
+      subtype: "can_use_tool",
+      toolName: "Write",
+      displayName: "Write",
+      description: "out.txt",
+      input: { file_path: "/ws/out.txt", content: "hi" },
+      raw: {},
+    };
+    const wp = formatClaudeControlPrompt(writeReq);
+    expect(wp.prompt).toContain("Write（out.txt）");
+    expect(wp.options.decisions).toEqual(["approve", "reject"]);
+    expect(mapSarpDecisionToClaudeControl(writeReq, { type: "approve" })).toEqual({
+      behavior: "allow",
+      updatedInput: { file_path: "/ws/out.txt", content: "hi" },
+    });
+    expect(mapSarpDecisionToClaudeControl(writeReq, { type: "reject", message: "不写" })).toEqual({
+      behavior: "deny",
+      message: "不写",
+    });
+
+    const askReq = {
+      requestId: "r-q",
+      subtype: "can_use_tool",
+      toolName: "AskUserQuestion",
+      input: {
+        questions: [
+          {
+            question: "Which env?",
+            options: [
+              { label: "Staging", description: "staging" },
+              { label: "Prod", description: "prod" },
+            ],
+          },
+        ],
+      },
+      raw: {},
+    };
+    const ap = formatClaudeControlPrompt(askReq);
+    expect(ap.options.decisions).toEqual(["respond", "reject"]);
+    expect(ap.prompt).toContain("Which env?");
+    expect(ap.prompt).toContain("1) Staging");
+    // 输序号 "2" 精确命中第 2 个选项 label
+    expect(mapSarpDecisionToClaudeControl(askReq, { type: "respond", message: "2" })).toEqual({
+      behavior: "allow",
+      updatedInput: { ...askReq.input, answers: { "Which env?": "Prod" } },
+    });
+    // 输自由文本原样带入 answers
+    expect(mapSarpDecisionToClaudeControl(askReq, { type: "respond", message: "Canary" })).toEqual({
+      behavior: "allow",
+      updatedInput: { ...askReq.input, answers: { "Which env?": "Canary" } },
+    });
+  });
+
+  it("P0-2：openSession live interrupt 往返 + send cancelled 返回 { status: 'cancelled' }", async () => {
+    FakePersistentClaude.reset();
+    const driver = createClaudeRuntimeDriver();
+    const onLiveInterrupt = vi.fn();
+    const onLiveInterruptCleared = vi.fn();
+    const session = driver.openSession(openOpts({ permissionMode: "host", onLiveInterrupt, onLiveInterruptCleared }));
+    const inst = FakePersistentClaude.instances[0]!;
+
+    // 模拟挂起一轮 send 并在途中收到 control_request
+    let releaseTurn!: (v: { cancelled?: boolean }) => void;
+    vi.spyOn(inst, "sendTurn").mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          releaseTurn = res;
+        }),
+    );
+    const turnP = session.send({
+      turnId: "t1",
+      conversationId: "conv-1",
+      attempt: 1,
+      prompt: "do it",
+      source: { kind: "message", channel: "general", threadId: "th-1" },
+    });
+
+    expect(session.getActiveTurnContext?.()).toEqual({
+      conversationId: "conv-1",
+      channel: "general",
+      threadId: "th-1",
+      kind: "message",
+    });
+
+    inst.emitControl({
+      requestId: "ctrl-1",
+      subtype: "can_use_tool",
+      toolName: "Write",
+      description: "x.txt",
+      input: { file_path: "x.txt" },
+      raw: {},
+    });
+    expect(onLiveInterrupt).toHaveBeenCalledTimes(1);
+    expect(onLiveInterrupt.mock.calls[0]![0]).toMatchObject({
+      interruptId: "ctrl-1",
+      options: { decisions: ["approve", "reject"] },
+    });
+
+    expect(session.resolveLiveInterrupt?.("ctrl-1", { type: "approve" })).toBe(true);
+    expect(inst.resolvedControls[0]).toEqual({
+      id: "ctrl-1",
+      decision: { behavior: "allow", updatedInput: { file_path: "x.txt" } },
+    });
+    expect(onLiveInterruptCleared).toHaveBeenCalledWith("ctrl-1");
+
+    releaseTurn({ cancelled: true });
+    await expect(turnP).resolves.toEqual({ status: "cancelled" });
+    expect(session.getActiveTurnContext?.()).toBeNull();
   });
 });

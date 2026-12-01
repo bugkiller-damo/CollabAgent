@@ -25,11 +25,20 @@ messages between them.
   15s 去重 + 忙碌合并。
 - **安全**：scoped runtime token（server 侧 mint/吊销 + `agent-token-file.ts` 0600；
   本地 `agent-tokens.ts` 注册表已删——`issue()` 零调用，吊销全由 server 承担，2026-09-20 H1）、
-  `--allowedTools` 白名单 fail-closed（`command-presets.ts`；P0-1 2026-11-04：per-agent
-  `runtime_profile.permissionMode` whitelist|full（host 预留待 P0-2），full = `--permission-mode bypassPermissions`，
-  owner-only PATCH + 审计 `agent.permission_mode.change`；whitelist 档自动并入用户 MCP 前缀
-  `claude-user-mcp.ts`；旋钮 `SLOCK_CLAUDE_PERMISSION_PROFILE` / `SLOCK_AGENT_DISALLOWED_TOOLS` /
-  `SLOCK_AGENT_ALLOW_USER_MCP=0`）、env 白名单默认开启（A2 / P0.4；`SLOCK_ENV_INHERIT=1` 排障回退）。
+  `--allowedTools` 白名单 fail-closed（`command-presets.ts`；P0-1 2026-11-04 + P0-2 2026-12-01：per-agent
+  `runtime_profile.permissionMode` `whitelist|host|full` 三档齐全，`host` = 白名单 + `--permission-prompt-tool stdio`
+  经 `PersistentClaude` control 协议走 Slock 机主实时审批卡（含 `AskUserQuestion`/Plan 模式，`SLOCK_APPROVAL_TIMEOUT_MS`
+  默认 10min 超时自动 deny 且挂起期暂停沉默看门狗），`full` = `--permission-mode bypassPermissions`，三档常驻会话均支持
+  `cancelTurn`（`control_request/interrupt` 不杀温进程）；owner-only PATCH + 审计 `agent.permission_mode.change`；
+  whitelist/host 档自动并入用户 MCP 前缀 `claude-user-mcp.ts`；旋钮 `SLOCK_CLAUDE_PERMISSION_PROFILE` /
+  `SLOCK_AGENT_DISALLOWED_TOOLS` / `SLOCK_AGENT_ALLOW_USER_MCP=0`）、env 白名单默认开启（A2 / P0.4；
+  P0-4 2026-12-01：`agent-env-whitelist.ts` 新增 provider 与开发对等两组非敏感可选放行，`whitelist` 默认关、
+  `host`/`full` 默认开，`SLOCK_ENV_ALLOW_PROVIDER=1|0` / `SLOCK_ENV_ALLOW_DEV_PARITY=1|0` 可显式覆写，
+  `*_KEY`/`_TOKEN`/`_SECRET`/`_PASSWORD`/`AUTHTOKEN`/`AUTH_CONFIG`/`CREDENTIAL` 仍严拒；
+  Claude provider 凭据/路由覆盖复用本机 `runtime-secrets.json`（`claude-provider-env.ts`，桶 `claude` 与
+  `claude:<agentName>`，`slock runtime secret set/unset/list` 管理，只进子进程内存 env、绝不落 `.mcp.json` 或日志值）；
+  启动预检 `daemon-core.ts:checkClaude` 升级接入 `probeClaudeAuth`（`claude auth status`）+ secret store 扫描；
+  `SLOCK_ENV_INHERIT=1` 仍为排障回退）。
 - **Claude spawn 注入（P0-3，2026-11-04）**：headless 不再往 cwd 写 `.mcp.json` / `.claude/settings.local.json`——
   MCP 经 `--mcp-config=<slockDir>/mcp/<agent>.json`、effort 经每 spawn `--effort`（`SLOCK_AGENT_EFFORT`
   low|medium|high|xhigh|max，默认 medium）；spawn 时 `cleanupLegacyWorkspaceClaudeFiles` 清专属工作区遗留文件
@@ -83,7 +92,7 @@ messages between them.
 | 驱动 | `drivers/persistent-claude.ts`（默认）/ `claude-print.ts`（one-shot）/ `drivers/probe.ts` |
 | bridge runtime（SARP/1） | `agent-runtime-driver.ts`（driver/session 契约，`cancelTurn`）/ `agent-runtime-events.ts`（规范化事件）/ `drivers/jsonl-bridge-runtime.ts`（driver 工厂）/ `drivers/persistent-jsonl-worker.ts`（worker 会话）/ `agent-runtime-manifest.ts` + `runtime-manifest-manager.ts`（本机 manifest+probe+审计+CRUD）/ `agent-runtime-profile.ts`（profile 解析+promptProfile）/ `bridge-turn-prompt.ts`（平台/回合 prompt）/ `agent-runtime-interrupt-store.ts`（pending interrupt+resume token+options）/ `runtime-secret-store.ts`（secretRefs 取值）/ `runtime-probe-snapshot.ts` + `runtime-entrypoint-refresh.ts` + `runtime-diagnostics.ts`（probe 快照/刷新/诊断）/ `agent-conversation-id.ts`（稳定 conversationId）/ `agent-runtime-crash-guard.ts`（熔断）/ `process-tree.ts`（进程树杀）/ `sarp-conformance.ts`（合规 runner）/ `sarp-protocol.ts`（帧类型） |
 | 队列与生命周期 | `agent-dispatch-queue.ts` / `live-run-registry.ts` / `agent-run-store.ts` / `agent-cost-tracker.ts`（D3） / `agent-context-builder.ts`（D1） / `agent-thread-sessions.ts`（D2） / `agent-progress.ts`（D4 进度条） / `idle-reclaimer.ts` / `supervisor.ts` |
-| 安全 | `agent-token-file.ts` / `agent-env-whitelist.ts` / `command-presets.ts` / `command-resolver.ts` / `auth.ts` / `redact.ts`（P1.15：`sk_agent_/sk_machine_` 出口脱敏） / `private-dir.ts`（P1.15：`.slock` 0700；H6：`slockDir()` 状态树根，可用 `SLOCK_STATE_DIR` 覆盖） |
+| 安全 | `agent-token-file.ts` / `agent-env-whitelist.ts` / `claude-provider-env.ts`（P0-4） / `command-presets.ts` / `command-resolver.ts` / `auth.ts` / `redact.ts`（P1.15：`sk_agent_/sk_machine_` 出口脱敏） / `private-dir.ts`（P1.15：`.slock` 0700；H6：`slockDir()` 状态树根，可用 `SLOCK_STATE_DIR` 覆盖） |
 | 启动与提示 | `agent-startup.ts` / `system-prompt.ts` / `setup-slock-wrapper.ts` / `restart-summary.ts` / `agent-mcp-config.ts` / `agent-workspace.ts` / `mcp-bundle.ts` + `mcp/`（slock-mcp-server / message-split / upload-payload） |
 | PTY 兜底（❄️冻结保留） | `agent-manager.ts` / `agent-manager-support.ts` / `post-start-input-writer.ts` / `pty-output-bus.ts` / `terminal-state.ts` / `terminal-log.ts`* |
 | 会话 | `agent-sessions.ts`（sessionId 捕获/恢复）/ `agent-session-store.ts`（A2：agent→sessionId 持久化，`--resume` 温启动）/ `agent-dir-name.ts` |
@@ -120,6 +129,7 @@ pnpm vitest run          # packages/daemon 测试（47 文件 / 497 用例）
 
 | 文档 | 用途 |
 |------|------|
+| `docs/2026-12-01/01-p2-11-sdk-spike-and-p0-2-design.md` | **P2-11 Agent SDK vs 自研选型 Spike + 探针 #2~#8 实机闭环 + P0-2（control 协议 / host 审批 / AskUserQuestion / cancelTurn）设计与验收报告** |
 | `docs/2026-10-29/01-claude-cli-parity-analysis.md` | **daemon ↔ Claude CLI 能力对齐分析：G1~G12 差距（白名单/control 协议/env/cwd/多模态等）+ P0~P2 优化方案 + whitelist/host/full profile 矩阵 + 实机探针清单**（原始取证 `_claude-cli-raw-findings.md`） |
 | `docs/2026-10-27/01-bridge-runtime-内部开发者指南.md` | **bridge runtime（SARP/1）内部开发者指南：架构/协议生命周期/SDK API/manifest/排障全解 + 实机输出** |
 | `docs/2026-10-23/01-daemon-global-install-distribution.md` | **daemon 全局安装与分发设计（raft 式 `irm|iex` + 全局 `slock`；S1 产物化 + S2 npm 全局装已落地，S3~S5 未动工）** |

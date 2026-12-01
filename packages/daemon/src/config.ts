@@ -42,6 +42,8 @@ export const DAEMON_ENV_DEFAULTS = {
   contextBuilder: true,
   sessionResume: true,
   envInherit: false,
+  envAllowProvider: null as boolean | null,
+  envAllowDevParity: null as boolean | null,
   verbosePty: false,
   logPtyBus: true,
   idleReclaimMs: 1_800_000,
@@ -50,6 +52,7 @@ export const DAEMON_ENV_DEFAULTS = {
   dispatchInflightMs: 360_000,
   dispatchMaxRetries: 3,
   persistentTurnMs: 300_000,
+  approvalTimeoutMs: 600_000,
   resumeGraceMs: 3_000,
   sessionCaptureDelayMs: 5_000,
   contextMaxMessages: 40,
@@ -85,6 +88,18 @@ export type DaemonEnv = {
   sessionResume: boolean;
   /** `SLOCK_ENV_INHERIT=1`：子进程全量继承 daemon env（排障回退） */
   envInherit: boolean;
+  /**
+   * P0-4：`SLOCK_ENV_ALLOW_PROVIDER=1|0`——显式开/关 provider 非敏感 env 组
+   * （`ANTHROPIC_BASE_URL`/`ANTHROPIC_MODEL`/Bedrock/Vertex/`NODE_EXTRA_CA_CERTS`/非敏感 `CLAUDE_CODE_*`）。
+   * 未设（`null`）时按权限档位决定：`whitelist` 默认关，`host`/`full` 默认开。
+   */
+  envAllowProvider: boolean | null;
+  /**
+   * P0-4：`SLOCK_ENV_ALLOW_DEV_PARITY=1|0`——显式开/关开发对等非敏感 env 组
+   * （`SSH_AUTH_SOCK`/`GIT_SSH_COMMAND`/`PSModulePath`/`EDITOR`/非敏感 `DOCKER_*`/`KUBECONFIG`/`SSL_CERT_FILE` 等）。
+   * 未设（`null`）时按权限档位决定：`whitelist` 默认关，`host`/`full` 默认开。
+   */
+  envAllowDevParity: boolean | null;
   /** `SLOCK_VERBOSE_PTY=1`：把 PTY 字节镜像到 stdout（PTY only，headless 无效） */
   verbosePty: boolean;
   /** `SLOCK_VERBOSE_PTY=0` 关闭 daemon-core 的 PTY bus 就绪日志；默认开（PTY only） */
@@ -101,6 +116,8 @@ export type DaemonEnv = {
   dispatchMaxRetries: number;
   /** `SLOCK_PERSISTENT_TURN_MS`：PersistentClaude 沉默超时 */
   persistentTurnMs: number;
+  /** `SLOCK_APPROVAL_TIMEOUT_MS`：P0-2 host 档审批挂起超时（默认 10min；超时自动 deny 解挂） */
+  approvalTimeoutMs: number;
   /** `SLOCK_RESUME_GRACE_MS`：resume 快速失败判定窗口（PTY 与 headless persistent 共用；测试向） */
   resumeGraceMs: number;
   /** `SLOCK_SESSION_CAPTURE_DELAY_MS`：捕获 sessionId 前等待（PTY only——headless 从流事件学 id，无捕获延迟；测试向） */
@@ -178,6 +195,12 @@ const parseAgentEffort = (raw: string | undefined): AgentEffort => {
   return AGENT_EFFORTS.includes(v) ? v : DAEMON_ENV_DEFAULTS.agentEffort;
 };
 
+const parseOptionalBool = (raw: string | undefined): boolean | null => {
+  if (raw === "1") return true;
+  if (raw === "0") return false;
+  return null;
+};
+
 /**
  * 从 env 解析完整 daemon 配置。调用方可传入伪造 env（测试）；
  * 缺省读 `process.env`。
@@ -192,6 +215,8 @@ export const loadDaemonEnv = (env: NodeJS.ProcessEnv = process.env): DaemonEnv =
     contextBuilder: env.SLOCK_CONTEXT_BUILDER !== "0",
     sessionResume: env.SLOCK_SESSION_RESUME !== "0",
     envInherit: env.SLOCK_ENV_INHERIT === "1",
+    envAllowProvider: parseOptionalBool(env.SLOCK_ENV_ALLOW_PROVIDER),
+    envAllowDevParity: parseOptionalBool(env.SLOCK_ENV_ALLOW_DEV_PARITY),
     verbosePty: env.SLOCK_VERBOSE_PTY === "1",
     logPtyBus: env.SLOCK_VERBOSE_PTY !== "0",
     idleReclaimMs: parsePositiveInt(env.SLOCK_IDLE_RECLAIM_MS, DAEMON_ENV_DEFAULTS.idleReclaimMs),
@@ -200,6 +225,7 @@ export const loadDaemonEnv = (env: NodeJS.ProcessEnv = process.env): DaemonEnv =
     dispatchInflightMs: parsePositiveInt(env.SLOCK_DISPATCH_INFLIGHT_MS, DAEMON_ENV_DEFAULTS.dispatchInflightMs),
     dispatchMaxRetries: parsePositiveInt(env.SLOCK_DISPATCH_MAX_RETRIES, DAEMON_ENV_DEFAULTS.dispatchMaxRetries),
     persistentTurnMs: parsePositiveInt(env.SLOCK_PERSISTENT_TURN_MS, DAEMON_ENV_DEFAULTS.persistentTurnMs),
+    approvalTimeoutMs: parsePositiveInt(env.SLOCK_APPROVAL_TIMEOUT_MS, DAEMON_ENV_DEFAULTS.approvalTimeoutMs),
     resumeGraceMs: parsePositiveInt(env.SLOCK_RESUME_GRACE_MS, DAEMON_ENV_DEFAULTS.resumeGraceMs),
     sessionCaptureDelayMs: parsePositiveInt(
       env.SLOCK_SESSION_CAPTURE_DELAY_MS,

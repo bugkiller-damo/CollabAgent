@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyAgentEnv, buildAgentEnv, diffAgentEnv, resolveAgentEnvMode } from "../src/agent-env-whitelist.js";
+import {
+  applyAgentEnv,
+  buildAgentEnv,
+  diffAgentEnv,
+  resolveAgentEnvMode,
+  resolveClaudeEnvOptions,
+} from "../src/agent-env-whitelist.js";
 
 /** 构造一个模拟的 daemon 全量 env（避免依赖测试进程真实 env） */
 const fakeFullEnv = () =>
@@ -199,6 +205,134 @@ describe("agent-env-whitelist", () => {
       process.env.SLOCK_ENV_INHERIT = "1";
       process.env.SLOCK_ENV_WHITELIST = "1";
       expect(resolveAgentEnvMode()).toBe("inherit");
+    });
+  });
+
+  describe("P0-4：provider 与开发对等可选组", () => {
+    const parityFullEnv = () =>
+      ({
+        ...fakeFullEnv(),
+        // provider 非敏感组
+        ANTHROPIC_BASE_URL: "https://relay.example.com/anthropic",
+        ANTHROPIC_MODEL: "claude-sonnet-4-6",
+        ANTHROPIC_SMALL_FAST_MODEL: "claude-haiku-4-5",
+        CLAUDE_CODE_USE_BEDROCK: "1",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        AWS_REGION: "us-east-1",
+        AWS_PROFILE: "dev",
+        ANTHROPIC_VERTEX_PROJECT_ID: "my-gcp-proj",
+        NODE_EXTRA_CA_CERTS: "/etc/ssl/corp.pem",
+        // provider 敏感凭据（绝不可通过白名单组隐式放行）
+        ANTHROPIC_API_KEY: "sk-ant-should-stay-blocked",
+        ANTHROPIC_AUTH_TOKEN: "tok-should-stay-blocked",
+        ANTHROPIC_CUSTOM_HEADERS: "Authorization: Bearer secret",
+        CLAUDE_CODE_OAUTH_TOKEN: "oauth-should-stay-blocked",
+        // 开发对等非敏感组
+        SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
+        GIT_SSH_COMMAND: "ssh -i /home/u/.ssh/id_ed25519",
+        PSModulePath: "C:\\Modules",
+        EDITOR: "code --wait",
+        DOCKER_HOST: "npipe:////./pipe/docker_engine",
+        DOCKER_BUILDKIT: "1",
+        KUBECONFIG: "/home/u/.kube/config",
+        SSL_CERT_FILE: "/etc/ssl/cert.pem",
+        REQUESTS_CA_BUNDLE: "/etc/ssl/cert.pem",
+        NPM_CONFIG_REGISTRY: "https://registry.npmjs.org",
+        // 开发对等里的敏感项（前缀通配也必须拦截）
+        DOCKER_AUTH_CONFIG: '{"auths":{}}',
+        NPM_CONFIG__AUTHTOKEN: "npm_secret_token",
+      }) as NodeJS.ProcessEnv;
+
+    it("默认 whitelist 不放行 provider 与开发对等组（安全基线不变）", () => {
+      const env = buildAgentEnv({}, parityFullEnv());
+      expect(env.ANTHROPIC_BASE_URL).toBeUndefined();
+      expect(env.ANTHROPIC_MODEL).toBeUndefined();
+      expect(env.CLAUDE_CODE_USE_BEDROCK).toBeUndefined();
+      expect(env.AWS_REGION).toBeUndefined();
+      expect(env.NODE_EXTRA_CA_CERTS).toBeUndefined();
+      expect(env.SSH_AUTH_SOCK).toBeUndefined();
+      expect(env.DOCKER_HOST).toBeUndefined();
+      expect(env.KUBECONFIG).toBeUndefined();
+      expect(env.PSModulePath).toBeUndefined();
+      // 凭据同样剔除
+      expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+      expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    });
+
+    it("allowProvider=true 仅放行非敏感 provider 组，凭据键与 custom headers 仍拒绝", () => {
+      const env = buildAgentEnv({}, parityFullEnv(), { allowProvider: true });
+      expect(env.ANTHROPIC_BASE_URL).toBe("https://relay.example.com/anthropic");
+      expect(env.ANTHROPIC_MODEL).toBe("claude-sonnet-4-6");
+      expect(env.ANTHROPIC_SMALL_FAST_MODEL).toBe("claude-haiku-4-5");
+      expect(env.CLAUDE_CODE_USE_BEDROCK).toBe("1");
+      expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
+      expect(env.AWS_REGION).toBe("us-east-1");
+      expect(env.AWS_PROFILE).toBe("dev");
+      expect(env.ANTHROPIC_VERTEX_PROJECT_ID).toBe("my-gcp-proj");
+      expect(env.NODE_EXTRA_CA_CERTS).toBe("/etc/ssl/corp.pem");
+      // 凭据绝不隐式透传
+      expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+      expect(env.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+      expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+      expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(env.SLOCK_API_KEY).toBeUndefined();
+      // 开发对等组未开启
+      expect(env.DOCKER_HOST).toBeUndefined();
+      expect(env.SSH_AUTH_SOCK).toBeUndefined();
+    });
+
+    it("allowDevParity=true 放行非敏感开发对等组，拦截 DOCKER_AUTH_CONFIG 与 NPM_CONFIG__AUTHTOKEN", () => {
+      const env = buildAgentEnv({}, parityFullEnv(), { allowDevParity: true });
+      expect(env.SSH_AUTH_SOCK).toBe("/tmp/ssh-agent.sock");
+      expect(env.GIT_SSH_COMMAND).toBe("ssh -i /home/u/.ssh/id_ed25519");
+      expect(env.PSModulePath).toBe("C:\\Modules");
+      expect(env.EDITOR).toBe("code --wait");
+      expect(env.DOCKER_HOST).toBe("npipe:////./pipe/docker_engine");
+      expect(env.DOCKER_BUILDKIT).toBe("1");
+      expect(env.KUBECONFIG).toBe("/home/u/.kube/config");
+      expect(env.SSL_CERT_FILE).toBe("/etc/ssl/cert.pem");
+      expect(env.REQUESTS_CA_BUNDLE).toBe("/etc/ssl/cert.pem");
+      expect(env.NPM_CONFIG_REGISTRY).toBe("https://registry.npmjs.org");
+      // 前缀通配里的凭据必须被拒
+      expect(env.DOCKER_AUTH_CONFIG).toBeUndefined();
+      expect(env.NPM_CONFIG__AUTHTOKEN).toBeUndefined();
+      expect(env.SLOCK_API_KEY).toBeUndefined();
+      // provider 组未开启
+      expect(env.ANTHROPIC_BASE_URL).toBeUndefined();
+    });
+
+    it("SLOCK_ENV_ALLOW_PROVIDER=1 / SLOCK_ENV_ALLOW_DEV_PARITY=1 在未传 opts 时生效", () => {
+      const full = {
+        ...parityFullEnv(),
+        SLOCK_ENV_ALLOW_PROVIDER: "1",
+        SLOCK_ENV_ALLOW_DEV_PARITY: "1",
+      };
+      const env = buildAgentEnv({}, full);
+      expect(env.ANTHROPIC_BASE_URL).toBe("https://relay.example.com/anthropic");
+      expect(env.DOCKER_HOST).toBe("npipe:////./pipe/docker_engine");
+      expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(env.SLOCK_API_KEY).toBeUndefined();
+    });
+
+    it("resolveClaudeEnvOptions：whitelist 默认关、host/full 默认开，显式 1/0 覆盖", () => {
+      expect(resolveClaudeEnvOptions("whitelist", {})).toEqual({ allowProvider: false, allowDevParity: false });
+      expect(resolveClaudeEnvOptions(undefined, {})).toEqual({ allowProvider: false, allowDevParity: false });
+      expect(resolveClaudeEnvOptions("host", {})).toEqual({ allowProvider: true, allowDevParity: true });
+      expect(resolveClaudeEnvOptions("full", {})).toEqual({ allowProvider: true, allowDevParity: true });
+      // whitelist 显式开
+      expect(resolveClaudeEnvOptions("whitelist", { SLOCK_ENV_ALLOW_PROVIDER: "1" })).toEqual({
+        allowProvider: true,
+        allowDevParity: false,
+      });
+      // host 显式关
+      expect(
+        resolveClaudeEnvOptions("host", { SLOCK_ENV_ALLOW_PROVIDER: "0", SLOCK_ENV_ALLOW_DEV_PARITY: "0" }),
+      ).toEqual({
+        allowProvider: false,
+        allowDevParity: false,
+      });
     });
   });
 });

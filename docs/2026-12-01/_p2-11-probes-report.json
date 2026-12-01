@@ -1,0 +1,401 @@
+{
+  "claudeBin": "C:\\Users\\14431\\.local\\bin\\claude.exe",
+  "claudeVersion": "2.1.325 (Claude Code)",
+  "harness": "real claude.exe 2.1.325 + local mock Anthropic /v1/messages SSE server",
+  "timestamp": "2026-12-01T08:51:23.356Z",
+  "probes": {
+    "P8_auth_status": {
+      "ok": true,
+      "elapsedMs": 396,
+      "httpCalls": 0,
+      "outputWithUserSettings": {
+        "loggedIn": true,
+        "authMethod": "oauth_token",
+        "apiProvider": "firstParty",
+        "analyticsDisabled": false,
+        "projectsDirectory": "C:\\Users\\14431\\.claude\\projects",
+        "configDirectory": "C:\\Users\\14431\\.claude",
+        "loginExpiresAt": null,
+        "consoleProfileSignInOffered": true
+      },
+      "note": "Non-interactive JSON (--json default, exit 0), BUT local-only check: treats settings.json ANTHROPIC_AUTH_TOKEN as authMethod=oauth_token/loggedIn=true without validating upstream 401."
+    },
+    "P7_print_multiturn": {
+      "ok": true,
+      "elapsedMs": 3959,
+      "httpCalls": 3,
+      "aliveAfterTurn1": true,
+      "sameSessionId": true,
+      "r1": "AUX",
+      "r2": "ZEBRA_REMEMBERED",
+      "seenTurns": [
+        {
+          "msgCount": 2,
+          "lastUser": "# Environment\nYou have been invoked in the following environment: \n - Primary wo"
+        },
+        {
+          "msgCount": 4,
+          "lastUser": "What animal?"
+        }
+      ],
+      "exit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    "P2a_host_without_stdio_flag": {
+      "ok": true,
+      "elapsedMs": 2000,
+      "httpCalls": 3,
+      "controlRequestCount": 0,
+      "controlRequests": [],
+      "fileCreated": false,
+      "permissionDenials": [
+        {
+          "tool_name": "Write",
+          "tool_use_id": "toolu_host_1",
+          "tool_input": {
+            "file_path": "host-only.txt",
+            "content": "hello"
+          }
+        }
+      ],
+      "resultSubtype": "success",
+      "exit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    "P2a_stdio_allow_and_deny": {
+      "ok": true,
+      "elapsedMs": 2140,
+      "httpCalls": 5,
+      "controlRequests": [
+        {
+          "turn": 1,
+          "ev": {
+            "type": "control_request",
+            "request_id": "41c8d877-e047-4c15-8c15-824f17120ce5",
+            "request": {
+              "subtype": "can_use_tool",
+              "tool_name": "Write",
+              "display_name": "Write",
+              "input": {
+                "file_path": "allowed.txt",
+                "content": "turn-1"
+              },
+              "description": "allowed.txt",
+              "permission_suggestions": [
+                {
+                  "type": "setMode",
+                  "mode": "acceptEdits",
+                  "destination": "session"
+                }
+              ],
+              "server_policy_ask_only": true,
+              "tool_use_id": "toolu_stdio_1"
+            }
+          }
+        },
+        {
+          "turn": 2,
+          "ev": {
+            "type": "control_request",
+            "request_id": "468de71e-6abf-4282-93c0-c57ddb45bae2",
+            "request": {
+              "subtype": "can_use_tool",
+              "tool_name": "Write",
+              "display_name": "Write",
+              "input": {
+                "file_path": "denied.txt",
+                "content": "turn-2"
+              },
+              "description": "denied.txt",
+              "permission_suggestions": [
+                {
+                  "type": "setMode",
+                  "mode": "acceptEdits",
+                  "destination": "session"
+                }
+              ],
+              "server_policy_ask_only": true,
+              "tool_use_id": "toolu_stdio_2"
+            }
+          }
+        }
+      ],
+      "allowedCreated": true,
+      "allowedContent": "turn-1",
+      "deniedCreated": false,
+      "r1": {
+        "subtype": "success",
+        "result": "tool_result_is_error=false:File created successfully",
+        "denials": []
+      },
+      "r2": {
+        "subtype": "success",
+        "result": "tool_result_is_error=true:Owner denied Write in Slock",
+        "denials": [
+          {
+            "tool_name": "Write",
+            "tool_use_id": "toolu_stdio_2",
+            "tool_input": {
+              "file_path": "denied.txt",
+              "content": "turn-2"
+            }
+          }
+        ]
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    "P2b_interrupt_mid_bash": {
+      "ok": true,
+      "interruptControlResponse": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "req_int_mid",
+          "response": {
+            "still_queued": []
+          }
+        }
+      },
+      "interruptLatencyMs": 389,
+      "interruptedTurnResult": {
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "stop_reason": "tool_use"
+      },
+      "aliveAfterInterrupt": true,
+      "turn2AfterInterruptResult": {
+        "subtype": "success",
+        "result": "SURVIVED_TURN_2"
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    "P2b_interrupt_during_pending_can_use_tool": {
+      "ok": true,
+      "cancelledToolRequestId": "7134cd6c-fb1e-4e98-934f-b4853de54aec",
+      "interruptControlResponse": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "req_int_pend",
+          "response": {
+            "still_queued": []
+          }
+        }
+      },
+      "interruptLatencyMs": 51,
+      "interruptedTurnResult": {
+        "subtype": "error_during_execution",
+        "is_error": true
+      },
+      "fileCreated": false,
+      "turn2AfterInterruptResult": {
+        "subtype": "success",
+        "result": "SURVIVED_PENDING_INT"
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    "P3_ask_user_question": {
+      "ok": true,
+      "elapsedMs": 2001,
+      "httpCalls": 3,
+      "hasAskUserInInitTools": true,
+      "hasExitPlanInInitTools": true,
+      "initTools": [
+        "Task",
+        "AskUserQuestion",
+        "Bash",
+        "CronCreate",
+        "CronDelete",
+        "CronList",
+        "DesignSync",
+        "Edit",
+        "EnterPlanMode",
+        "EnterWorktree",
+        "ExitPlanMode",
+        "ExitWorktree",
+        "Glob",
+        "Grep",
+        "ListAgents",
+        "Monitor",
+        "NotebookEdit",
+        "PowerShell",
+        "PushNotification",
+        "Read",
+        "ReportFindings",
+        "ScheduleWakeup",
+        "SendMessage",
+        "Skill",
+        "TaskStop",
+        "ToolSearch",
+        "WebFetch",
+        "WebSearch",
+        "Workflow",
+        "Write"
+      ],
+      "controlRequests": [
+        {
+          "type": "control_request",
+          "request_id": "67144413-c3fa-4e7e-99a8-49a917f7c551",
+          "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "AskUserQuestion",
+            "display_name": "AskUserQuestion",
+            "input": {
+              "questions": [
+                {
+                  "question": "Which deploy target?",
+                  "header": "Deploy",
+                  "options": [
+                    {
+                      "label": "Staging",
+                      "description": "Deploy to staging env"
+                    },
+                    {
+                      "label": "Production",
+                      "description": "Deploy to prod env"
+                    }
+                  ],
+                  "multiSelect": false
+                }
+              ]
+            },
+            "tool_use_id": "toolu_ask_1",
+            "requires_user_interaction": true
+          }
+        }
+      ],
+      "capturedToolResult": {
+        "type": "tool_result",
+        "content": "Your questions have been answered: \"Which deploy target?\"=\"Staging\". You can now continue with these answers in mind.",
+        "tool_use_id": "toolu_ask_1",
+        "cache_control": {
+          "type": "ephemeral"
+        }
+      },
+      "result": {
+        "subtype": "success",
+        "result": "ASK_DONE",
+        "denials": []
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    "P4_multimodal_image": {
+      "ok": true,
+      "elapsedMs": 1984,
+      "httpCalls": 2,
+      "sentBase64Len": 108,
+      "forwardedImageBlocksInApiRequest": [
+        {
+          "type": "image",
+          "sourceType": "base64",
+          "media_type": "image/png",
+          "dataLen": 108
+        }
+      ],
+      "result": {
+        "subtype": "success",
+        "is_error": false,
+        "result": "RED"
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    "P5_slash_compact": {
+      "ok": true,
+      "elapsedMs": 2102,
+      "httpCalls": 4,
+      "hasCompactBoundary": true,
+      "compactEvents": [
+        {
+          "type": "system",
+          "subtype": "status",
+          "status": "compacting"
+        },
+        {
+          "type": "system",
+          "subtype": "status",
+          "status": null
+        },
+        {
+          "type": "system",
+          "subtype": "init"
+        },
+        {
+          "type": "system",
+          "subtype": "compact_boundary",
+          "compact_metadata": {
+            "trigger": "manual",
+            "pre_tokens": 120,
+            "post_tokens": 2576,
+            "cumulative_dropped_tokens": 0,
+            "duration_ms": 44
+          }
+        },
+        {
+          "type": "user"
+        },
+        {
+          "type": "user"
+        },
+        {
+          "type": "result",
+          "subtype": "success"
+        }
+      ],
+      "turn2Result": {
+        "subtype": "success",
+        "is_error": false,
+        "result": ""
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    "P6_model_sonnet_1m_and_fallback": {
+      "ok": true,
+      "elapsedMs": 2529,
+      "httpCalls": 3,
+      "initModel": "claude-sonnet-5-5",
+      "modelsRequestedToApi": [
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-5"
+      ],
+      "result": {
+        "subtype": "success",
+        "is_error": false,
+        "result": "MODEL_OK",
+        "modelUsage": {
+          "claude-sonnet-5-5": {
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "canonicalModel": "claude-sonnet-5-5",
+            "provider": "firstParty"
+          }
+        }
+      },
+      "exit": {
+        "code": 0,
+        "signal": null
+      }
+    }
+  }
+}

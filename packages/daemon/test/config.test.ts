@@ -186,4 +186,21 @@ describe("P0-3：effort 五值解析", () => {
     expect(loadDaemonEnv({ SLOCK_AGENT_EFFORT: "bogus" }).agentEffort).toBe("medium");
     expect(loadDaemonEnv({}).agentEffort).toBe("medium");
   });
+
+  it("P0-2：SLOCK_APPROVAL_TIMEOUT_MS 默认 600000，正整数覆盖，非法回落默认", () => {
+    expect(loadDaemonEnv({}).approvalTimeoutMs).toBe(600_000);
+    expect(loadDaemonEnv({ SLOCK_APPROVAL_TIMEOUT_MS: "45000" }).approvalTimeoutMs).toBe(45_000);
+    expect(loadDaemonEnv({ SLOCK_APPROVAL_TIMEOUT_MS: "0" }).approvalTimeoutMs).toBe(600_000);
+    expect(loadDaemonEnv({ SLOCK_APPROVAL_TIMEOUT_MS: "bad" }).approvalTimeoutMs).toBe(600_000);
+  });
+
+  it("P0-4：SLOCK_ENV_ALLOW_PROVIDER / SLOCK_ENV_ALLOW_DEV_PARITY 三态解析（1/0/未设→null）", () => {
+    expect(loadDaemonEnv({}).envAllowProvider).toBeNull();
+    expect(loadDaemonEnv({}).envAllowDevParity).toBeNull();
+    expect(loadDaemonEnv({ SLOCK_ENV_ALLOW_PROVIDER: "1" }).envAllowProvider).toBe(true);
+    expect(loadDaemonEnv({ SLOCK_ENV_ALLOW_PROVIDER: "0" }).envAllowProvider).toBe(false);
+    expect(loadDaemonEnv({ SLOCK_ENV_ALLOW_PROVIDER: "yes" }).envAllowProvider).toBeNull();
+    expect(loadDaemonEnv({ SLOCK_ENV_ALLOW_DEV_PARITY: "1" }).envAllowDevParity).toBe(true);
+    expect(loadDaemonEnv({ SLOCK_ENV_ALLOW_DEV_PARITY: "0" }).envAllowDevParity).toBe(false);
+  });
 });

@@ -161,6 +161,10 @@ export interface IAgentRuntime {
     /** server 注入的审批人 handle → 回合 source.sender */
     approver?: string,
   ): Promise<void>;
+  /** P0-2：审批面驳回——优先驳回 Claude 活跃 in-flight 审批（发 deny 解挂），否则删持久化 bridge pending */
+  dismissInterrupt(agentId: string, conversationId: string): boolean;
+  /** P0-2：汇总持久化 bridge pending 与内存态 Claude 活跃 in-flight 审批（供 interrupts:state 全量快照） */
+  listPendingInterrupts(): import("./agent-runtime-interrupt-store.js").PendingRuntimeInterrupt[];
   runAgent(
     agentName: string,
     channelName: string,
@@ -272,6 +276,9 @@ export const createAgentRuntime = (
   const persistentSessions = new Map<string, AgentRuntimeSession>();
   // A5：agentName → scoped token 签发时间戳（常驻会话临期刷新用，见 dispatch-headless）
   const credentialIssuedAt = new Map<string, number>();
+  // P0-2：Claude host 档回合内同步挂起的实时审批（key = `${agentId}:${interruptId}`，纯内存——进程死即失效）
+  const liveInterrupts = new Map<string, import("./agent-runtime-interrupt-store.js").PendingRuntimeInterrupt>();
+  let notifyLiveInterrupts = (): void => {};
 
   // ---- B1：结构化观察帧总线（headless 路径的围观数据源，见 agent-observation.ts）----
   const observationBus = createObservationBus();
@@ -374,6 +381,16 @@ export const createAgentRuntime = (
     idleReclaimer.untrack(name);
     turnTracker.decPending(name);
     turnTracker.clearBusyObserved(name);
+    // P0-2：进程销毁时同步清理该 agent 可能残留的挂起审批，避免 Web 留僵尸审批卡
+    const targetId = agentNameToId.get(name);
+    let clearedLive = false;
+    for (const [k, rec] of [...liveInterrupts.entries()]) {
+      if (rec.agentName === name || (targetId && rec.agentId === targetId)) {
+        liveInterrupts.delete(k);
+        clearedLive = true;
+      }
+    }
+    if (clearedLive) notifyLiveInterrupts();
   };
 
   // ---- 退出清理链（见 agent-runtime-exit.ts）----
@@ -535,12 +552,24 @@ export const createAgentRuntime = (
     createClaudeRuntimeDriver(),
     ...(cfg.experimentalBridgeRuntimes ? [createJsonlBridgeRuntimeDriver({ manifestLoader })] : []),
   ]);
-  // Phase 2：待恢复 interrupt 持久化（§11.4；bridge 专属，claude 不产生）。
-  // 批次 C（P1.4）：onChange 转发给 options.onInterruptsChange（daemon-core
-  // 推 interrupts:state）；测试注入自带 store 时通知由该 store 自行触发。
+  // Phase 2：待恢复 interrupt 持久化（§11.4；bridge 专属，claude live 审批存内存表）。
+  // 批次 C（P1.4）+ P0-2：onChange 汇总持久化与内存态 live 审批后转发给 options.onInterruptsChange。
+  const listAllPendingInterrupts = (): import("./agent-runtime-interrupt-store.js").PendingRuntimeInterrupt[] => [
+    ...interruptStore.list(),
+    ...liveInterrupts.values(),
+  ];
+  notifyLiveInterrupts = (): void => {
+    try {
+      options.onInterruptsChange?.(listAllPendingInterrupts());
+    } catch {
+      /* 快照推送是旁路 */
+    }
+  };
   const interruptStore =
     options.interruptStore ??
-    createRuntimeInterruptStore(defaultInterruptStorePath(), { onChange: options.onInterruptsChange });
+    createRuntimeInterruptStore(defaultInterruptStorePath(), {
+      onChange: (records) => options.onInterruptsChange?.([...records, ...liveInterrupts.values()]),
+    });
   // 批次 C（P1.5）：entrypoint 运行诊断——dispatch 失败/恢复打点，
   // 摘要经 entrypoints:refresh 的 diagnostics 字段上报。
   const diagnostics = options.diagnostics ?? createRuntimeDiagnostics(defaultDiagnosticsPath());
@@ -621,6 +650,32 @@ export const createAgentRuntime = (
     interruptStore,
     crashGuard,
     diagnostics,
+    onLiveInterrupt: (agentId, agentName, session, prompt) => {
+      const ctx = session.getActiveTurnContext?.();
+      const channel = ctx?.channel;
+      const conversationId = ctx?.conversationId ?? (channel ? `channel:${channel}` : `agent:${agentId}`);
+      liveInterrupts.set(`${agentId}:${prompt.interruptId}`, {
+        agentId,
+        agentName,
+        ...(channel ? { channel } : {}),
+        ...(ctx?.threadId ? { threadId: ctx.threadId } : {}),
+        runtime: "claude",
+        conversationId,
+        interruptId: prompt.interruptId,
+        resumeToken: "",
+        prompt: prompt.prompt,
+        options: prompt.options,
+        ...(ctx?.kind ? { kind: ctx.kind } : {}),
+        createdAt: Date.now(),
+        expiresAt: prompt.expiresAt,
+      });
+      notifyLiveInterrupts();
+    },
+    onLiveInterruptCleared: (agentId, interruptId) => {
+      if (liveInterrupts.delete(`${agentId}:${interruptId}`)) {
+        notifyLiveInterrupts();
+      }
+    },
     onDeliveryQueued: options.onDeliveryQueued,
     onDeliveryDeadLetter: options.onDeliveryDeadLetter,
     observationBus,
@@ -664,10 +719,11 @@ export const createAgentRuntime = (
     runAgentTriage,
 
     /**
-     * WP10：interrupt:resolve（server 路由来的审批面结构化决定）。
-     * 只读校验 pending——缺失/过期/interruptId 不符/决定未被声明
-     * → warn + 重推快照，不消费记录；合法 → 以 pending 的 channel/
-     * thread/kind 入队一条 resolve 硬边界条目，身份复核在 doDispatch。
+     * WP10 + P0-2：interrupt:resolve（server 路由来的审批面结构化决定）。
+     * - P0-2：若命中 Claude 活跃 in-flight 审批（liveInterrupts），直接调用
+     *   `session.resolveLiveInterrupt` 往 stdin 写 `control_response`，**不经 A1 队列重新入队**
+     *   （否则与阻塞中的当前回合死锁）；
+     * - 否则走既有 bridge 持久化 pending 路径：只读校验后入队 resolve 硬边界条目。
      */
     resolveInterrupt(
       agentId: string,
@@ -676,13 +732,40 @@ export const createAgentRuntime = (
       decision: import("./sarp-protocol.js").SarpResumeDecision,
       approver?: string,
     ): Promise<void> {
-      const rePush = (): void => {
-        try {
-          options.onInterruptsChange?.(interruptStore.list());
-        } catch {
-          /* 快照推送是旁路 */
+      const rePush = (): void => notifyLiveInterrupts();
+      const liveKey = `${agentId}:${interruptId}`;
+      const live = liveInterrupts.get(liveKey);
+      if (live) {
+        const agentName = resolveAgentName(agentId) ?? live.agentName ?? null;
+        const session = agentName ? persistentSessions.get(agentName) : undefined;
+        const decisionAllowed =
+          live.conversationId === conversationId &&
+          live.expiresAt > Date.now() &&
+          (live.options?.decisions === undefined || live.options.decisions.includes(decision.type));
+        if (!agentName || !session?.resolveLiveInterrupt || !decisionAllowed) {
+          console.warn(
+            `[Daemon] live interrupt resolve ignored: invalid/expired ` +
+              `(agent=${agentName ?? agentId} conv=${conversationId} interrupt=${interruptId})`,
+          );
+          if (live.expiresAt <= Date.now()) liveInterrupts.delete(liveKey);
+          rePush();
+          return Promise.resolve();
         }
-      };
+        const ok = session.resolveLiveInterrupt(interruptId, decision);
+        liveInterrupts.delete(liveKey);
+        rePush();
+        if (ok) {
+          console.log(
+            `[Daemon] @${agentName} live host control ${interruptId.slice(0, 8)} resolved (${decision.type})` +
+              `${approver ? ` by @${approver}` : ""}`,
+          );
+        } else {
+          console.warn(
+            `[Daemon] @${agentName} live host control ${interruptId.slice(0, 8)} resolve failed (session dead)`,
+          );
+        }
+        return Promise.resolve();
+      }
       const pending = interruptStore.list().find((r) => r.agentId === agentId && r.conversationId === conversationId);
       const agentName = resolveAgentName(agentId) ?? pending?.agentName ?? null;
       const decisionAllowed =
@@ -711,6 +794,28 @@ export const createAgentRuntime = (
         undefined,
         { conversationId, interruptId, decision },
       );
+    },
+
+    dismissInterrupt(agentId: string, conversationId: string): boolean {
+      let dismissedLive = false;
+      for (const [k, rec] of [...liveInterrupts.entries()]) {
+        if (rec.agentId === agentId && rec.conversationId === conversationId) {
+          liveInterrupts.delete(k);
+          dismissedLive = true;
+        }
+      }
+      if (dismissedLive) {
+        const agentName = resolveAgentName(agentId);
+        const session = agentName ? persistentSessions.get(agentName) : undefined;
+        session?.dismissLiveInterrupts?.("Dismissed by owner in Slock");
+        notifyLiveInterrupts();
+      }
+      const deletedDurable = interruptStore.delete(agentId, conversationId);
+      return dismissedLive || deletedDurable;
+    },
+
+    listPendingInterrupts() {
+      return listAllPendingInterrupts();
     },
 
     registerAgent(id: string, name: string, info: AgentRegistrationInfo): void {

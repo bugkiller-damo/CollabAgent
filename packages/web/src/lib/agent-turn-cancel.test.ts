@@ -19,8 +19,14 @@ describe("canCancelTurn（WP11：「停止当前回合」可见性矩阵）", ()
     expect(canCancelTurn({ ...visible, runtime: "langchain" })).toBe(true);
   });
 
-  it("claude / 未知 / 空 runtime → 隐藏", () => {
-    expect(canCancelTurn({ ...visible, runtime: "claude" })).toBe(false);
+  it("P0-2：claude + working + 属主 → 显示（无需 capabilities.cancel）", () => {
+    expect(canCancelTurn({ ...visible, runtime: "claude", capabilities: null })).toBe(true);
+    expect(canCancelTurn({ ...visible, runtime: "claude", capabilities: undefined })).toBe(true);
+    expect(canCancelTurn({ ...visible, runtime: "claude", status: "idle", capabilities: null })).toBe(false);
+    expect(canCancelTurn({ ...visible, runtime: "claude", ownedByMe: false, capabilities: null })).toBe(false);
+  });
+
+  it("未知 / 空 runtime → 隐藏", () => {
     expect(canCancelTurn({ ...visible, runtime: "codex" })).toBe(false);
     expect(canCancelTurn({ ...visible, runtime: undefined })).toBe(false);
   });

@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { applyAgentEnv } from "./agent-env-whitelist.js";
+import type { ClaudePermissionMode } from "@collabagent/shared";
+import { applyAgentEnv, resolveClaudeEnvOptions } from "./agent-env-whitelist.js";
 import { asClaudeStreamEvent, type ClaudeStreamEvent, isPlainObject } from "./claude-stream.js";
 import { getClaudePermissionArgs } from "./command-presets.js";
 import { resolveClaudeBinary } from "./command-resolver.js";
@@ -30,8 +31,8 @@ export function claudePrint(
   cwd?: string,
   onStreamEvent?: (ev: ClaudeStreamEvent) => void,
   model?: string,
-  /** P0-1：生效权限档位（undefined/whitelist = --allowedTools；full = bypassPermissions） */
-  permissionMode?: "whitelist" | "full",
+  /** P0-1/P0-2：生效权限档位（one-shot 立即关闭 stdin，host 档在下方传 stdioControl:false 降级 whitelist） */
+  permissionMode?: ClaudePermissionMode,
   /** P0-3：`--mcp-config` 文件路径 / `--add-dir` 列表 / `--effort` 值 */
   mcpConfigFile?: string,
   addDirs?: string[],
@@ -45,13 +46,17 @@ export function claudePrint(
       console.warn(
         "[ClaudePrint] WARNING: permission profile FULL (--permission-mode bypassPermissions): agent can run any tool with the machine owner's privileges",
       );
+    } else if (permissionMode === "host") {
+      console.warn(
+        "[ClaudePrint] host permission profile requires persistent mode; degrading to whitelist for one-shot",
+      );
     }
     const args = [
       "--print",
       "--output-format",
       "stream-json",
       "--verbose",
-      ...getClaudePermissionArgs({ mode: permissionMode, cwd }),
+      ...getClaudePermissionArgs({ mode: permissionMode, cwd, stdioControl: false }),
     ];
     // P0-3/G7：MCP/目录/effort 旗标注入（与 persistent 同序）
     if (mcpConfigFile) args.push(`--mcp-config=${mcpConfigFile}`);
@@ -74,7 +79,7 @@ export function claudePrint(
 
     console.log("[ClaudePrint] Calling Claude...");
 
-    const childEnv = applyAgentEnv(extraEnv || {}, "ClaudePrint");
+    const childEnv = applyAgentEnv(extraEnv || {}, "ClaudePrint", resolveClaudeEnvOptions(permissionMode));
     const childCwd = cwd || process.cwd();
     const child = needsShell(cmd)
       ? spawn([q(cmd), ...args.map(q)].join(" "), {

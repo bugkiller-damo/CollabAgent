@@ -54,10 +54,11 @@ export async function dispatchDaemonMessage(ctx: HandlerContext, msg: WsToDaemon
       handleWorkspaceRead(ctx, msg);
       break;
     case "interrupt:dismiss":
-      // 批次 C（P1.4）：web 审批面驳回——删本地 pending 记录（resumeToken
-      // 随记录一并作废）；store.delete 触发 onChange → 回推新快照。
+      // 批次 C（P1.4）+ P0-2：web 审批面驳回——若有 Claude 活跃 in-flight 审批先发 deny 解挂，
+      // 再删本地持久化 pending 记录（resumeToken 随记录作废，触发 onChange 回推快照）。
       if (msg.agentId && msg.conversationId) {
         try {
+          ctx.runtime.dismissInterrupt?.(msg.agentId, msg.conversationId);
           ctx.runtime.__getInterruptStore().delete(msg.agentId, msg.conversationId);
         } catch (err) {
           console.warn(`[Daemon] interrupt dismiss failed: ${(err as Error)?.message}`);

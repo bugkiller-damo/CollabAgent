@@ -539,8 +539,8 @@ describe("Phase 1: agent runtime_profile entrypoint", () => {
   });
 });
 
-describe("P0-1: agent permissionMode 档位", () => {
-  it("set full → 存续；model-only PATCH 保留；null 清除；host/垃圾/非 claude → 400；变更记审计", async () => {
+describe("P0-1/P0-2: agent permissionMode 档位", () => {
+  it("set full/host → 存续；model-only PATCH 保留；null 清除；垃圾/非 claude → 400；变更记审计", async () => {
     const owner = await registerUser();
     const comp = await ensureTestComputer(owner);
     const created = await api("/api/agents", {
@@ -572,27 +572,30 @@ describe("P0-1: agent permissionMode 档位", () => {
     expect(p3.status).toBe(200);
     expect((await auditRows()).length).toBe(before);
 
-    // null 显式清除 → 回默认（键消失）
+    // P0-2：切到 host 档成功存续并记审计 full→host
+    const host = await patch({ permissionMode: "host" });
+    expect(host.status).toBe(200);
+    expect(host.data.agent.runtime_profile.permissionMode).toBe("host");
+
+    // null 显式清除 → 回默认（键消失，记审计 host→whitelist）
     const p4 = await patch({ permissionMode: null });
     expect(p4.status).toBe(200);
     expect(p4.data.agent.runtime_profile.permissionMode).toBeUndefined();
 
-    // host 未开放 / 非法值 / 非 claude runtime 显式设档 → 400
-    const host = await patch({ permissionMode: "host" });
-    expect(host.status).toBe(400);
-    expect(host.data.code).toBe("permission_mode_unsupported");
+    // 非法值 / 非 claude runtime 显式设档 → 400
     const bad = await patch({ permissionMode: "bogus" });
     expect(bad.status).toBe(400);
     expect(bad.data.code).toBe("permission_mode_invalid");
-    const nonClaude = await patch({ runtime: "bridge", permissionMode: "full" });
+    const nonClaude = await patch({ runtime: "bridge", permissionMode: "host" });
     expect(nonClaude.status).toBe(400);
     expect(nonClaude.data.code).toBe("permission_mode_runtime");
 
-    // 审计：whitelist→full、full→whitelist 两条变化事件
+    // 审计：whitelist→full、full→host、host→whitelist 三条变化事件
     const events = await auditRows();
-    expect(events.length).toBeGreaterThanOrEqual(2);
+    expect(events.length).toBeGreaterThanOrEqual(3);
     expect(events[0].payload).toMatchObject({ from: "whitelist", to: "full" });
-    expect(events[1].payload).toMatchObject({ from: "full", to: "whitelist" });
+    expect(events[1].payload).toMatchObject({ from: "full", to: "host" });
+    expect(events[2].payload).toMatchObject({ from: "host", to: "whitelist" });
   });
 });
 

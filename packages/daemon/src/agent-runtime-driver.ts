@@ -10,10 +10,19 @@
  *   拒绝（启动配置错误），未知 runtime 在派发路径抛 permanent DispatchError。
  */
 
+import type { ClaudePermissionMode } from "@collabagent/shared";
 import type { DispatchKind } from "./agent-dispatch-queue.js";
 import type { AgentRuntimeEvent, AgentRuntimeInterrupt, AgentRuntimeUsage } from "./agent-runtime-events.js";
 import { DispatchError } from "./errors.js";
-import type { SarpResumeDecision, SarpTurnMessage } from "./sarp-protocol.js";
+import type { SarpInterruptOptions, SarpResumeDecision, SarpTurnMessage } from "./sarp-protocol.js";
+
+/** P0-2：回合内同步挂起的实时审批/提问载荷（如 Claude host 档 `can_use_tool` / `AskUserQuestion`） */
+export interface LiveControlPrompt {
+  interruptId: string;
+  prompt: string;
+  options: SarpInterruptOptions;
+  expiresAt: number;
+}
 
 export type AgentRuntimeMode = "persistent" | "oneshot";
 
@@ -88,11 +97,22 @@ export interface AgentRuntimeSession {
   // biome-ignore lint/suspicious/noConfusingVoidType: void 是有意的——persistent 会话可只经事件结算不返回值
   send(request: AgentTurnRequest): Promise<void | AgentRuntimeTurnResult>;
   /**
-   * WP11：停止当前回合（不销毁会话/进程）。可选能力——目前只有
-   * bridge/SARP 常驻 worker 会话实现（turn.cancel 帧）；未实现 = 该
-   * runtime 不支持回合级取消，runtime 层按 no-op 处理。
+   * WP11 + P0-2：停止当前回合（不销毁会话/进程）。bridge/SARP（turn.cancel）与
+   * Claude 常驻会话（control_request/interrupt）均已实现；未实现 = 该 runtime
+   * 不支持回合级取消（如 oneshot），runtime 层按 no-op 处理。
    */
   cancelTurn?(reason: string): Promise<CancelTurnResult>;
+  /** P0-2：直接应答回合内同步挂起的实时审批/提问（写 stdin，不重新进 A1 队列） */
+  resolveLiveInterrupt?(interruptId: string, decision: SarpResumeDecision): boolean;
+  /** P0-2：驳回当前会话挂起的全部实时审批（发 deny 解挂，不杀进程） */
+  dismissLiveInterrupts?(message?: string): boolean;
+  /** P0-2：当前活跃回合所属会话上下文（供 live interrupt 填 conversationId/channel/threadId） */
+  getActiveTurnContext?(): {
+    conversationId: string;
+    channel?: string;
+    threadId?: string;
+    kind?: DispatchKind;
+  } | null;
   stop(): void | Promise<void>;
 }
 
@@ -110,8 +130,8 @@ export interface AgentRuntimeOpenOptions {
    * 启动命令——openSession 只收到稳定 ID，命令/路径不随 profile 流动。
    */
   entrypoint?: string;
-  /** P0-1：claude 生效权限档位（仅 claude driver 消费；缺省 = whitelist 语义） */
-  permissionMode?: "whitelist" | "full";
+  /** P0-1/P0-2：claude 生效权限档位（仅 claude driver 消费；缺省 = whitelist 语义） */
+  permissionMode?: ClaudePermissionMode;
   /** P0-3：claude 专属——`--mcp-config` 文件路径（slockDir()/mcp/<agent>.json） */
   mcpConfigFile?: string;
   /** P0-3：claude 专属——`--add-dir` 目录列表（已 resolve 的绝对路径） */
@@ -121,6 +141,10 @@ export interface AgentRuntimeOpenOptions {
   resumeSessionRef?: string;
   onResumeFailed?: (sessionRef: string) => void;
   onEvent: (event: AgentRuntimeEvent) => void;
+  /** P0-2：回合内同步挂起的实时审批通知（Claude host 档 `can_use_tool` / `AskUserQuestion`） */
+  onLiveInterrupt?: (prompt: LiveControlPrompt) => void;
+  /** P0-2：挂起的实时审批已被应答/超时/取消/退出清理时通知 */
+  onLiveInterruptCleared?: (interruptId: string) => void;
   onExit?: () => void;
   /**
    * Phase 2：bridge runtime 的 initialize 载荷素材（claude driver 忽略）。

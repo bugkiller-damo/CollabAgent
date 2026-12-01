@@ -284,6 +284,15 @@ export interface DispatchDeps {
    * lastOkAt 并清错。缺省不打点（测试可不传）。
    */
   diagnostics?: import("./runtime-diagnostics.js").IRuntimeDiagnostics;
+  /** P0-2：回合内同步挂起的实时审批（Claude host 档）——转发至 agent-runtime 内存表 */
+  onLiveInterrupt?: (
+    agentId: string,
+    agentName: string,
+    session: AgentRuntimeSession,
+    prompt: import("./agent-runtime-driver.js").LiveControlPrompt,
+  ) => void;
+  /** P0-2：挂起的实时审批清理通知 */
+  onLiveInterruptCleared?: (agentId: string, interruptId: string) => void;
 }
 
 /**
@@ -589,6 +598,8 @@ export const createDispatch = (deps: DispatchDeps): IDispatch => {
       interruptStore: deps.interruptStore,
       crashGuard,
       diagnostics: deps.diagnostics,
+      onLiveInterrupt: deps.onLiveInterrupt,
+      onLiveInterruptCleared: deps.onLiveInterruptCleared,
       haltGen,
       serverUrl: options.serverUrl,
       apiKey: options.apiKey,

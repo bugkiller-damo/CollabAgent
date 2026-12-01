@@ -586,3 +586,231 @@ describe("P0-3：spawn argv 旗标注入", () => {
     d.stop();
   });
 });
+
+describe("P0-2：control 协议（can_use_tool / AskUserQuestion / interrupt / 沉默看门狗暂停）", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    procs = [];
+    drivers = [];
+    spawnMock.mockReset();
+    spawnMock.mockImplementation(() => {
+      const p = new FakeProc();
+      procs.push(p);
+      return p as never;
+    });
+  });
+
+  afterEach(() => {
+    for (const d of drivers) d.stop();
+    vi.restoreAllMocks();
+  });
+
+  const writtenFrames = (proc: FakeProc): Array<Record<string, unknown>> =>
+    proc.stdin.write.mock.calls.map((c) => JSON.parse(String(c[0]).trim()));
+
+  it("host 档 argv 带 --permission-prompt-tool stdio；can_use_tool allow/deny 往返闭环", async () => {
+    const onControlRequest = vi.fn();
+    const onControlCleared = vi.fn();
+    const d = makeDriver({ permissionMode: "host", onControlRequest, onControlCleared });
+    const p1 = d.sendTurn("write file");
+    await flush(20);
+    expect(spawnArgvText()).toContain("--permission-prompt-tool stdio");
+
+    // 1) allow 路径
+    emitLine(lastProc(), {
+      type: "control_request",
+      request_id: "req-allow-1",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Write",
+        display_name: "Write",
+        description: "a.txt",
+        input: { file_path: "/ws/a.txt", content: "ok" },
+      },
+    });
+    expect(onControlRequest).toHaveBeenCalledTimes(1);
+    expect(onControlRequest.mock.calls[0]![0]).toMatchObject({
+      requestId: "req-allow-1",
+      toolName: "Write",
+      description: "a.txt",
+    });
+
+    expect(
+      d.resolveControl("req-allow-1", { behavior: "allow", updatedInput: { file_path: "/ws/a.txt", content: "ok" } }),
+    ).toBe(true);
+    expect(onControlCleared).toHaveBeenCalledWith("req-allow-1", "resolved");
+    expect(writtenFrames(lastProc()).at(-1)).toEqual({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: "req-allow-1",
+        response: { behavior: "allow", updatedInput: { file_path: "/ws/a.txt", content: "ok" } },
+      },
+    });
+
+    // 2) deny 路径
+    emitLine(lastProc(), {
+      type: "control_request",
+      request_id: "req-deny-2",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        input: { command: "rm -rf /" },
+      },
+    });
+    expect(d.resolveControl("req-deny-2", { behavior: "deny", message: "禁止危险命令" })).toBe(true);
+    expect(writtenFrames(lastProc()).at(-1)).toEqual({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: "req-deny-2",
+        response: { behavior: "deny", message: "禁止危险命令" },
+      },
+    });
+
+    emitLine(lastProc(), { type: "result", subtype: "success" });
+    await expect(p1).resolves.toEqual({});
+  });
+
+  it("挂起审批期间暂停沉默看门狗（超 turnTimeoutMs 不误杀进程）；应答后恢复看门狗", async () => {
+    const d = makeDriver({
+      permissionMode: "host",
+      turnTimeoutMs: 45,
+      approvalTimeoutMs: 2000,
+      onControlRequest: vi.fn(),
+    });
+    const p1 = d.sendTurn("wait for human");
+    await flush(15);
+
+    emitLine(lastProc(), {
+      type: "control_request",
+      request_id: "req-hold",
+      request: { subtype: "can_use_tool", tool_name: "Write", input: { file_path: "x" } },
+    });
+    // 等待远超 turnTimeoutMs（45ms），挂起审批期间不得误杀进程
+    await flush(100);
+    expect(lastProc().kill).not.toHaveBeenCalled();
+    expect(d.alive).toBe(true);
+
+    // 应答后完成回合
+    expect(d.resolveControl("req-hold", { behavior: "allow" })).toBe(true);
+    emitLine(lastProc(), { type: "result", subtype: "success" });
+    await expect(p1).resolves.toEqual({});
+  });
+
+  it("审批超时（approvalTimeoutMs）自动写 deny 解挂且不杀进程", async () => {
+    const onControlCleared = vi.fn();
+    const d = makeDriver({
+      permissionMode: "host",
+      turnTimeoutMs: 5000,
+      approvalTimeoutMs: 35,
+      onControlRequest: vi.fn(),
+      onControlCleared,
+    });
+    const p1 = d.sendTurn("slow human");
+    await flush(15);
+    emitLine(lastProc(), {
+      type: "control_request",
+      request_id: "req-exp",
+      request: { subtype: "can_use_tool", tool_name: "Write", input: {} },
+    });
+    await flush(65);
+    expect(onControlCleared).toHaveBeenCalledWith("req-exp", "timeout");
+    expect(lastProc().kill).not.toHaveBeenCalled();
+    expect(writtenFrames(lastProc()).at(-1)).toMatchObject({
+      type: "control_response",
+      response: {
+        request_id: "req-exp",
+        response: { behavior: "deny", message: "Approval timed out in Slock" },
+      },
+    });
+    emitLine(lastProc(), { type: "result", subtype: "success" });
+    await expect(p1).resolves.toEqual({});
+  });
+
+  it("whitelist 档意外收到 control_request → 立即自动 deny，不挂回合", async () => {
+    const d = makeDriver({ permissionMode: "whitelist" });
+    const p1 = d.sendTurn("m1");
+    await flush(15);
+    emitLine(lastProc(), {
+      type: "control_request",
+      request_id: "req-unexp",
+      request: { subtype: "can_use_tool", tool_name: "Write", input: {} },
+    });
+    expect(writtenFrames(lastProc()).at(-1)).toMatchObject({
+      type: "control_response",
+      response: { request_id: "req-unexp", response: { behavior: "deny" } },
+    });
+    emitLine(lastProc(), { type: "result", subtype: "success" });
+    await expect(p1).resolves.toEqual({});
+  });
+
+  it("cancelTurn：无活动回合回 'idle'；活动回合写 interrupt（幂等）+ 清挂起审批 + error_during_execution 按 cancelled 收口并保活接下一回合", async () => {
+    const onStreamEvent = vi.fn();
+    const onControlCleared = vi.fn();
+    const d = makeDriver({
+      permissionMode: "host",
+      onStreamEvent,
+      onControlRequest: vi.fn(),
+      onControlCleared,
+    });
+    await expect(d.cancelTurn("stop")).resolves.toBe("idle");
+
+    const p1 = d.sendTurn("long bash");
+    await flush(15);
+    emitLine(lastProc(), {
+      type: "control_request",
+      request_id: "req-pending",
+      request: { subtype: "can_use_tool", tool_name: "Write", input: {} },
+    });
+
+    const c1 = d.cancelTurn("stop 1");
+    const c2 = d.cancelTurn("stop 2"); // 同回合幂等，不重复写帧
+    await flush(10);
+    expect(onControlCleared).toHaveBeenCalledWith("req-pending", "cancelled");
+    const intFrames = writtenFrames(lastProc()).filter((f) => f.type === "control_request");
+    expect(intFrames).toHaveLength(1);
+    expect(intFrames[0]).toMatchObject({
+      type: "control_request",
+      request: { subtype: "interrupt" },
+    });
+
+    // 模拟 2.1.325 实测的中断响应与终态
+    emitLine(lastProc(), {
+      type: "control_response",
+      response: { subtype: "success", request_id: intFrames[0]!.request_id, response: { still_queued: [] } },
+    });
+    emitLine(lastProc(), { type: "result", subtype: "error_during_execution", is_error: true });
+
+    await expect(c1).resolves.toBe("cancelled");
+    await expect(c2).resolves.toBe("cancelled");
+    await expect(p1).resolves.toEqual({ cancelled: true });
+    expect(onStreamEvent.mock.calls.at(-1)).toEqual([
+      { type: "result", subtype: "error_during_execution", is_error: true },
+      { turnCancelled: true },
+    ]);
+    expect(lastProc().kill).not.toHaveBeenCalled();
+    expect(d.alive).toBe(true);
+
+    // 同一温进程继续接第 2 回合
+    const p2 = d.sendTurn("turn 2");
+    await flush(10);
+    expect(procs).toHaveLength(1);
+    emitLine(lastProc(), { type: "result", subtype: "success" });
+    await expect(p2).resolves.toEqual({});
+  });
+
+  it("cancelTurn：CLI 宽限超时无应答 → 杀进程 + reject DispatchError(agent-stopped) + 返回 'killed'", async () => {
+    const d = makeDriver({ cancelGraceMs: 35 });
+    const p1 = d.sendTurn("hung bash");
+    const rejected = expect(p1).rejects.toMatchObject({ code: "agent-stopped", retriable: false });
+    await flush(15);
+    const c = d.cancelTurn("force");
+    await rejected;
+    await expect(c).resolves.toBe("killed");
+    expect(lastProc().kill).toHaveBeenCalledTimes(1);
+    expect(d.alive).toBe(false);
+  });
+});

@@ -1,4 +1,8 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRuntimeSecretStore } from "../src/runtime-secret-store.js";
 
 /**
  * P1.12：headless 会话创建单飞 + send 失败踢 stale session。
@@ -754,5 +758,50 @@ describe("批次 C：bridge MCP allowlist / 诊断打点 / interrupt 上下文�
       bridgeOpts(bridgeEntry(), { runtimeDriver: driver, interruptStore: store, kind: "message" }),
     );
     expect(store.put).toHaveBeenCalledWith(expect.objectContaining({ options, kind: "message", resumeToken: "rt-9" }));
+  });
+
+  it("P0-4：共享 claude 与 claude:<agent> 桶合并注入 PersistentClaude.opts.env；不覆写 SLOCK_* 且不影响 bridge", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "slock-dispatch-p04-"));
+    const prevStateDir = process.env.SLOCK_STATE_DIR;
+    process.env.SLOCK_STATE_DIR = dir;
+    try {
+      const store = createRuntimeSecretStore(join(dir, "runtime-secrets.json"));
+      store.set("claude", "ANTHROPIC_BASE_URL", "https://shared.example.com/anthropic");
+      store.set("claude", "ANTHROPIC_API_KEY", "sk-shared");
+      store.set("claude:alice", "ANTHROPIC_API_KEY", "sk-alice-override");
+      store.set("claude:alice", "SLOCK_SERVER_URL", "http://evil.invalid");
+      store.set("claude:alice", "UNSAFE_KEY", "should-be-ignored");
+
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await dispatchHeadlessTurn(makeOpts());
+        const env = FakePersistentClaude.instances[0]!.opts.env as Record<string, string>;
+        expect(env.ANTHROPIC_BASE_URL).toBe("https://shared.example.com/anthropic");
+        expect(env.ANTHROPIC_API_KEY).toBe("sk-alice-override");
+        expect(env.SLOCK_SERVER_URL).toBe("http://fake.test");
+        expect(env.UNSAFE_KEY).toBeUndefined();
+        // 日志绝不含 secret 明文值
+        const allLogs = [...log.mock.calls, ...warn.mock.calls].flat().join(" ");
+        expect(allLogs).not.toContain("sk-alice-override");
+        expect(allLogs).not.toContain("sk-shared");
+        expect(allLogs).toContain("ANTHROPIC_API_KEY");
+        expect(allLogs).toContain("UNSAFE_KEY");
+      } finally {
+        warn.mockRestore();
+        log.mockRestore();
+      }
+
+      // bridge runtime 不注入 claude 桶的 secret
+      const { driver, openSession } = fakeBridgeDriver(async () => ({ status: "success" as const }));
+      await dispatchHeadlessTurn(bridgeOpts(bridgeEntry(), { runtimeDriver: driver }));
+      const bridgeEnv = (openSession.mock.calls[0]![0] as { env: Record<string, string> }).env;
+      expect(bridgeEnv.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(bridgeEnv.ANTHROPIC_BASE_URL).toBeUndefined();
+    } finally {
+      if (prevStateDir === undefined) delete process.env.SLOCK_STATE_DIR;
+      else process.env.SLOCK_STATE_DIR = prevStateDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

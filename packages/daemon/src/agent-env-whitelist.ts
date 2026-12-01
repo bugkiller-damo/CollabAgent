@@ -18,6 +18,7 @@
  * - SLOCK_ENV_WHITELIST=1：兼容别名，与默认同为 whitelist（A2 灰度期开关，现为 no-op）。
  */
 
+import type { ClaudePermissionMode } from "@collabagent/shared";
 import { loadDaemonEnv } from "./config.js";
 
 /** Windows 上 spawn claude.cmd / node / git 能正常工作的最小键集。
@@ -79,17 +80,103 @@ const DEV_TOOLCHAIN_KEYS = new Set([
 /** A7.5：按前缀放行的键族（大写比较）——locale、XDG 目录、vsvars 动态键 */
 const WHITELIST_PREFIXES = ["LC_", "XDG_", "VSCMD_"];
 
-/** A7.5：SLOCK_ENV_EXTRA 不允许追加的名字——防把凭据/密钥类变量名义上「加白」外泄 */
-const isUnsafeExtraName = (upper: string): boolean =>
-  upper.startsWith("SLOCK_") || upper.endsWith("_KEY") || upper.endsWith("_TOKEN") || upper.endsWith("_SECRET");
+/**
+ * P0-4：Provider 非敏感变量组（默认关；`host`/`full` 档或 `SLOCK_ENV_ALLOW_PROVIDER=1` 启用）。
+ * 绝不含 API key / token / secret / custom headers——凭据必须走本机 `runtime-secrets.json`
+ * （`claude-provider-env.ts`），不能从 daemon 环境隐式透传。
+ */
+const PROVIDER_ENV_KEYS = new Set([
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_MODEL",
+  "ANTHROPIC_SMALL_FAST_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  "ANTHROPIC_REASONING_MODEL",
+  "ANTHROPIC_VERTEX_PROJECT_ID",
+  "ANTHROPIC_FOUNDRY_RESOURCE",
+  "ANTHROPIC_FOUNDRY_BASE_URL",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "AWS_REGION",
+  "AWS_DEFAULT_REGION",
+  "AWS_PROFILE",
+  "CLOUD_ML_REGION",
+  "NODE_EXTRA_CA_CERTS",
+]);
+
+/** P0-4：Provider 非敏感前缀族——仍受 `isUnsafeEnvName` 拦截（如 `CLAUDE_CODE_OAUTH_TOKEN` 必被拒） */
+const PROVIDER_ENV_PREFIXES = ["CLAUDE_CODE_", "VERTEX_REGION_CLAUDE_"];
+
+/**
+ * P0-4：开发对等非敏感变量组（默认关；`host`/`full` 档或 `SLOCK_ENV_ALLOW_DEV_PARITY=1` 启用）。
+ * 让 `host`/`full` 下的 agent 与本机终端共享 SSH agent、Docker/Kube 上下文、CA 证书等非凭据环境。
+ */
+const DEV_PARITY_KEYS = new Set([
+  "SSH_AUTH_SOCK",
+  "GIT_SSH_COMMAND",
+  "PSMODULEPATH",
+  "EDITOR",
+  "VISUAL",
+  "KUBECONFIG",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "REQUESTS_CA_BUNDLE",
+  "CURL_CA_BUNDLE",
+  "NODE_OPTIONS",
+  "COLORTERM",
+]);
+
+/** P0-4：开发对等非敏感前缀族——仍受 `isUnsafeEnvName` 拦截（如 `NPM_CONFIG__AUTHTOKEN`/`DOCKER_AUTH_CONFIG` 必被拒） */
+const DEV_PARITY_PREFIXES = ["DOCKER_", "NPM_CONFIG_"];
+
+/**
+ * A7.5 / P0-4：凭据/平台保留名拦截——`SLOCK_ENV_EXTRA` 与所有可选前缀族均受此闸约束，
+ * 防止运维或前缀通配把密钥/令牌/密码误加白外泄给子进程。
+ */
+export const isUnsafeEnvName = (upper: string): boolean =>
+  upper.startsWith("SLOCK_") ||
+  upper.endsWith("_KEY") ||
+  upper.endsWith("_TOKEN") ||
+  upper.endsWith("_SECRET") ||
+  upper.endsWith("_PASSWORD") ||
+  upper.endsWith("_AUTH") ||
+  upper.includes("AUTHTOKEN") ||
+  upper.includes("AUTH_CONFIG") ||
+  upper.includes("CREDENTIAL");
 
 /** 代理变量：仅当 daemon 自身 env 里存在才转发（公司网络/本地代理场景） */
 const PROXY_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"];
 
 export type AgentEnvMode = "whitelist" | "inherit";
 
+export interface AgentEnvOptions {
+  /** P0-4：是否放行 provider 非敏感变量组（未传时回落 `SLOCK_ENV_ALLOW_PROVIDER === "1"`） */
+  allowProvider?: boolean;
+  /** P0-4：是否放行开发对等非敏感变量组（未传时回落 `SLOCK_ENV_ALLOW_DEV_PARITY === "1"`） */
+  allowDevParity?: boolean;
+}
+
 /** 每次调用时读 env（仓内惯例：测试在 beforeEach 里改 process.env 即可生效） */
 export const resolveAgentEnvMode = (): AgentEnvMode => (loadDaemonEnv().envInherit ? "inherit" : "whitelist");
+
+/**
+ * P0-4：按 Claude 权限档位与显式 env 开关解析可选白名单组。
+ * - `whitelist`（默认安全基线）：两组默认均关，除非显式设 `SLOCK_ENV_ALLOW_PROVIDER=1` / `SLOCK_ENV_ALLOW_DEV_PARITY=1`；
+ * - `host` / `full`（parity 档）：两组默认均开，可用 `=0` 显式关闭。
+ */
+export const resolveClaudeEnvOptions = (
+  permissionMode?: ClaudePermissionMode,
+  fullEnv: NodeJS.ProcessEnv = process.env,
+): AgentEnvOptions => {
+  const cfg = loadDaemonEnv(fullEnv);
+  const isParityProfile = permissionMode === "host" || permissionMode === "full";
+  return {
+    allowProvider: cfg.envAllowProvider ?? isParityProfile,
+    allowDevParity: cfg.envAllowDevParity ?? isParityProfile,
+  };
+};
 
 /**
  * 构造白名单 env。Windows env 键大小写不敏感（Node 层已归一化，但防御性
@@ -99,16 +186,26 @@ export const resolveAgentEnvMode = (): AgentEnvMode => (loadDaemonEnv().envInher
 export const buildAgentEnv = (
   overrides: Record<string, string>,
   fullEnv: NodeJS.ProcessEnv = process.env,
+  opts?: AgentEnvOptions,
 ): Record<string, string> => {
+  const daemonCfg = loadDaemonEnv(fullEnv);
+  const allowProvider = opts?.allowProvider ?? daemonCfg.envAllowProvider === true;
+  const allowDevParity = opts?.allowDevParity ?? daemonCfg.envAllowDevParity === true;
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(fullEnv)) {
     if (value === undefined) continue;
     const upper = key.toUpperCase();
-    if (
-      BASE_WHITELIST.has(upper) ||
-      DEV_TOOLCHAIN_KEYS.has(upper) ||
-      WHITELIST_PREFIXES.some((p) => upper.startsWith(p))
-    ) {
+    const inBase =
+      BASE_WHITELIST.has(upper) || DEV_TOOLCHAIN_KEYS.has(upper) || WHITELIST_PREFIXES.some((p) => upper.startsWith(p));
+    const inProvider =
+      allowProvider &&
+      !isUnsafeEnvName(upper) &&
+      (PROVIDER_ENV_KEYS.has(upper) || PROVIDER_ENV_PREFIXES.some((p) => upper.startsWith(p)));
+    const inDevParity =
+      allowDevParity &&
+      !isUnsafeEnvName(upper) &&
+      (DEV_PARITY_KEYS.has(upper) || DEV_PARITY_PREFIXES.some((p) => upper.startsWith(p)));
+    if (inBase || inProvider || inDevParity) {
       env[key] = value;
     }
   }
@@ -117,10 +214,10 @@ export const buildAgentEnv = (
     if (v !== undefined) env[key] = v;
   }
   // A7.5：SLOCK_ENV_EXTRA 显式追加的键名——在 fullEnv 里大小写不敏感查找并
-  // 按原始拼写拷贝；SLOCK_* 开头 / _KEY、_TOKEN、_SECRET 结尾的名字拒绝
+  // 按原始拼写拷贝；SLOCK_* 开头 / 凭据后缀名字拒绝
   //（防止运维误把凭据变量加白外泄）。追加发生在 overrides 合并之前，
   // 调用方显式 overrides 仍然最后胜出。
-  const extraNames = loadDaemonEnv(fullEnv).agentEnvExtra;
+  const extraNames = daemonCfg.agentEnvExtra;
   if (extraNames.length > 0) {
     const keyByUpper = new Map<string, string>();
     for (const key of Object.keys(fullEnv)) {
@@ -129,7 +226,7 @@ export const buildAgentEnv = (
     }
     for (const name of extraNames) {
       const upper = name.toUpperCase();
-      if (isUnsafeExtraName(upper)) continue;
+      if (isUnsafeEnvName(upper)) continue;
       const actual = keyByUpper.get(upper);
       if (actual === undefined) continue;
       const v = fullEnv[actual];
@@ -156,10 +253,14 @@ export const diffAgentEnv = (
 };
 
 /**
- * 三处 spawn 的统一入口：按模式返回最终给子进程的 env。
+ * 统一 spawn 入口：按模式返回最终给子进程的 env。
  * 默认 whitelist；`SLOCK_ENV_INHERIT=1` 才全量继承（明文 token 仍剔除）。
  */
-export const applyAgentEnv = (overrides: Record<string, string>, label: string): Record<string, string> => {
+export const applyAgentEnv = (
+  overrides: Record<string, string>,
+  label: string,
+  opts?: AgentEnvOptions,
+): Record<string, string> => {
   const mode = resolveAgentEnvMode();
   if (mode === "inherit") {
     console.warn(
@@ -174,5 +275,5 @@ export const applyAgentEnv = (overrides: Record<string, string>, label: string):
     delete full.SLOCK_AGENT_TOKEN;
     return full;
   }
-  return buildAgentEnv(overrides);
+  return buildAgentEnv(overrides, process.env, opts);
 };

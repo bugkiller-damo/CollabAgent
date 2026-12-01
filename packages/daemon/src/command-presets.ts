@@ -26,26 +26,30 @@ export { DEFAULT_AGENT_ALLOWED_TOOLS };
  *  `skipDangerousModePermissionPrompt` 用户设置的机器上非交互模式仍可能被拦。 */
 const FULL_PERMISSION_ARGS = ["--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions"];
 
-let hostModeWarned = false;
-
-/** P0-1：请求档位 → 生效档位（whitelist|full）。host 依赖 P0-2 control 协议，
- *  本版回落 whitelist 并每进程 warn 一次；未显式请求时取 daemon env 默认档。 */
-export function resolveClaudePermissionMode(requested: ClaudePermissionMode | undefined): "whitelist" | "full" {
+/** P0-1/P0-2：请求档位 → 生效档位（whitelist|host|full）。
+ *  P0-2 落地后 host 档正式生效（经 `--permission-prompt-tool stdio` + control 协议应答）；
+ *  未显式请求时取 daemon env 默认档。 */
+export function resolveClaudePermissionMode(
+  requested: ClaudePermissionMode | undefined,
+): "whitelist" | "host" | "full" {
   const mode = requested ?? loadDaemonEnv().claudePermissionProfile;
   if (mode === "full") return "full";
-  if (mode === "host" && !hostModeWarned) {
-    hostModeWarned = true;
-    console.warn("host permission profile requires the control protocol (P0-2), falling back to whitelist");
-  }
+  if (mode === "host") return "host";
   return "whitelist";
 }
 
 /** 每次调用读一次 env（测试可在 beforeEach 直接改 process.env 生效）。
- *  P0-1：opts.mode = "full" → bypassPermissions；whitelist/host → `--allowedTools`
- *  （allowUserMcp 开启时把发现的用户 MCP server 前缀并入，已在名单内的不重复）；
+ *  P0-1/P0-2：
+ *  - opts.mode = "full" → bypassPermissions；
+ *  - opts.mode = "host" → `--allowedTools` +（`stdioControl !== false` 时）`--permission-prompt-tool stdio`
+ *    （2.1.325 实机探针 #2a/#3：单传 `--permission-prompts host` 不发 control_request，
+ *    必须传 `--permission-prompt-tool stdio`，同时解锁 AskUserQuestion/Plan 模式）；
+ *  - whitelist/缺省 → `--allowedTools`（allowUserMcp 开启时把发现的用户 MCP server 前缀并入）；
  *  `SLOCK_AGENT_DISALLOWED_TOOLS` 对所有档位追加 `--disallowedTools`。
- *  零参调用保持 whitelist 语义（冻结 PTY 路径在用）。 */
-export function getClaudePermissionArgs(opts: { mode?: ClaudePermissionMode; cwd?: string } = {}): string[] {
+ *  零参调用保持 whitelist 语义（冻结 PTY 路径在用）；one-shot 传 `stdioControl: false` 降级回 whitelist。 */
+export function getClaudePermissionArgs(
+  opts: { mode?: ClaudePermissionMode; cwd?: string; stdioControl?: boolean } = {},
+): string[] {
   const env = loadDaemonEnv();
   const args: string[] = [];
   if (opts.mode === "full") {
@@ -60,6 +64,9 @@ export function getClaudePermissionArgs(opts: { mode?: ClaudePermissionMode; cwd
       if (extra.length > 0) list = `${list},${extra.join(",")}`;
     }
     args.push(`--allowedTools=${list}`);
+    if (opts.mode === "host" && opts.stdioControl !== false) {
+      args.push("--permission-prompt-tool", "stdio");
+    }
   }
   if (env.agentDisallowedTools) args.push(`--disallowedTools=${env.agentDisallowedTools}`);
   return args;

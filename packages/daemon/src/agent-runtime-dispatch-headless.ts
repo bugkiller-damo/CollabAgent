@@ -20,6 +20,7 @@ import {
 } from "./agent-startup.js";
 import type { IThreadSessionStore } from "./agent-thread-sessions.js";
 import { writeAgentTokenFile } from "./agent-token-file.js";
+import { resolveClaudeProviderSecrets } from "./claude-provider-env.js";
 import { loadDaemonEnv } from "./config.js";
 import { DispatchError, errMessage } from "./errors.js";
 import type { IIdleReclaimer } from "./idle-reclaimer.js";
@@ -121,6 +122,15 @@ export interface DispatchHeadlessTurnOpts {
    * 仅 bridge runtime 打点（claude 无 entrypoint 概念）。
    */
   diagnostics?: import("./runtime-diagnostics.js").IRuntimeDiagnostics;
+  /** P0-2：回合内同步挂起的实时审批（Claude host 档 `can_use_tool` / `AskUserQuestion`） */
+  onLiveInterrupt?: (
+    agentId: string,
+    agentName: string,
+    session: AgentRuntimeSession,
+    prompt: import("./agent-runtime-driver.js").LiveControlPrompt,
+  ) => void;
+  /** P0-2：挂起的实时审批清理通知 */
+  onLiveInterruptCleared?: (agentId: string, interruptId: string) => void;
 }
 
 /**
@@ -293,7 +303,7 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
       issuedAt === undefined || Date.now() - issuedAt > AGENT_CREDENTIAL_TTL_MS - AGENT_CREDENTIAL_REFRESH_MARGIN_MS;
     let promptFile: string | undefined;
     let workspace: string | undefined;
-    let env: { SLOCK_AGENT_ID: string; SLOCK_AGENT_TOKEN_FILE: string; SLOCK_SERVER_URL: string } | undefined;
+    let env: Record<string, string> | undefined;
     // Phase 2：bridge initialize 载荷素材（claude 路径恒 undefined）
     let platformPrompt: string | undefined;
     let mcpDescriptor: import("./agent-runtime-driver.js").AgentRuntimeOpenOptions["mcp"];
@@ -359,6 +369,21 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
             );
           }
         } else {
+          // P0-4：从本机 runtime-secrets.json（claude / claude:<agent> 桶）注入
+          // Claude provider 凭据与路由覆盖——仅进子进程内存 env，不落盘、不打值；
+          // SLOCK_* 平台键后合并，防止被覆写。
+          const providerSecrets = resolveClaudeProviderSecrets(agentName);
+          if (providerSecrets.ignoredKeys.length > 0) {
+            console.warn(
+              `[Daemon] @${agentName} ignored non-allowlisted Claude secret store keys: ${providerSecrets.ignoredKeys.join(", ")}`,
+            );
+          }
+          if (providerSecrets.injectedKeys.length > 0) {
+            env = { ...providerSecrets.env, ...env };
+            console.log(
+              `[Daemon] @${agentName} injected Claude provider env from local secret store: ${providerSecrets.injectedKeys.join(", ")}`,
+            );
+          }
           // P0-3/G5：先清专属工作区里 PTY/旧 headless 时代 writeMcpConfig 注入的
           // 文件（CLAUDE.md/.mcp.json/.claude/settings.local.json——headless 现在
           // 经旗标注入，这些只会带来陈旧冲突）。只对专属工作区跑——projectDir/
@@ -424,9 +449,10 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
       // 各 open 一个常驻会话，后写覆盖前写、旧实例永不 stop。
       let session: AgentRuntimeSession;
       try {
-        session = await ensurePersistentSession(agentName, persistentSessions, sessionCreates, () =>
+        session = await ensurePersistentSession(agentName, persistentSessions, sessionCreates, () => {
           // create 只在 map 无会话时执行（= needsSpawn），spawn-only 变量此时必已赋值
-          runtimeDriver.openSession({
+          let createdSession: AgentRuntimeSession | undefined;
+          const s = runtimeDriver.openSession({
             agentName,
             mode: "persistent",
             // P0-3：resolved projectDir 优先；无效/未设回落专属工作区
@@ -438,7 +464,7 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
             // bridge=manifest 校验后的 fixed/allowlist 值）。
             model: runtimeProfile.model,
             entrypoint: runtimeProfile.entrypoint,
-            // P0-1：claude 生效权限档位（bridge driver 忽略）
+            // P0-1/P0-2：claude 生效权限档位（bridge driver 忽略）
             permissionMode: runtimeProfile.permissionMode,
             // P0-3：claude 目录/MCP/effort 注入（bridge driver 忽略）
             addDirs: spawnAddDirs,
@@ -469,6 +495,12 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
               console.warn(`[Daemon] @${agentName} dropped saved session ${failedId.slice(0, 8)} (resume failed)`);
             },
             onEvent: (ev) => handleStreamEvent(agentName, ev),
+            onLiveInterrupt: (prompt) => {
+              if (createdSession) opts.onLiveInterrupt?.(agentId, agentName, createdSession, prompt);
+            },
+            onLiveInterruptCleared: (interruptId) => {
+              opts.onLiveInterruptCleared?.(agentId, interruptId);
+            },
             // 当前进程崩溃 / 外部 kill：headless 下不会再有 turn.end 事件，状态机
             // 靠这个回调从 working 解封。沉默超时由 session.send reject → 下方
             // catch 解封，不走本回调（P0.1：迟到 onExit 会拆掉新回合的进度条）。
@@ -480,8 +512,10 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
               }
               abortTurnGuards(agentName, turnGuards, progressTurns, opts.onProgress);
             },
-          }),
-        );
+          });
+          createdSession = s;
+          return s;
+        });
       } catch (err) {
         // Phase 5：spawn/handshake 期失败（openSession 同步抛 / ready 拒绝）
         // 记熔断账——command-not-found / runtime-start-timeout / worker-exited 等。

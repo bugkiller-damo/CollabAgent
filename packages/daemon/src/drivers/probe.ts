@@ -2,6 +2,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import type { RuntimeProbe } from "@collabagent/shared";
 import { RUNTIME_CATALOG_IDS, WIRED_RUNTIME_IDS } from "@collabagent/shared";
+import { buildAgentEnv, resolveClaudeEnvOptions } from "../agent-env-whitelist.js";
+import { resolveClaudeProviderSecrets } from "../claude-provider-env.js";
+import { loadDaemonEnv } from "../config.js";
 
 export function resolveCommandOnPath(command: string): string | null {
   const appData = process.env.APPDATA || "C:/Users/" + (process.env.USERNAME || "Default") + "/AppData/Roaming";
@@ -61,6 +64,92 @@ export function probeBinary(command: string): { available: boolean; version?: st
 
 export function probeClaude(): { available: boolean; version?: string } {
   return probeBinary("claude");
+}
+
+export interface ClaudeAuthStatus {
+  /** 是否成功从 `claude auth status` 解析到结构化登录态 */
+  checked: boolean;
+  /** 本地配置是否处于已登录/已提供凭据状态（注：CLI 本地检查，不向远端 API 发起验证） */
+  loggedIn: boolean;
+  authMethod?: string;
+  apiProvider?: string;
+  /** 未能完成探测时的简短原因（脱敏，不含任何凭据） */
+  error?: string;
+}
+
+const parseClaudeAuthJson = (raw: string): ClaudeAuthStatus | null => {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof parsed !== "object" || parsed === null || typeof parsed.loggedIn !== "boolean") {
+      return null;
+    }
+    return {
+      checked: true,
+      loggedIn: parsed.loggedIn,
+      ...(typeof parsed.authMethod === "string" && parsed.authMethod ? { authMethod: parsed.authMethod } : {}),
+      ...(typeof parsed.apiProvider === "string" && parsed.apiProvider ? { apiProvider: parsed.apiProvider } : {}),
+    };
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * P0-4：启动预检探测本机 `claude auth status`（2.1.325 实机探针 #8 证实默认输出 JSON）。
+ * 使用与 daemon 派发一致的白名单 env + 共享 `claude` secret 桶，反映子进程实际看到的鉴权视图。
+ * 纯本地配置检查，不发远端请求，不阻断启动（默认 5s 超时）。
+ */
+export function probeClaudeAuth(opts?: {
+  timeoutMs?: number;
+  sourceEnv?: NodeJS.ProcessEnv;
+  extraEnv?: Record<string, string>;
+}): ClaudeAuthStatus {
+  const cmd = resolveCommandOnPath("claude");
+  if (!cmd) return { checked: false, loggedIn: false, error: "claude binary not found" };
+
+  const sourceEnv = opts?.sourceEnv ?? process.env;
+  const daemonCfg = loadDaemonEnv(sourceEnv);
+  const sharedSecrets = opts?.extraEnv ?? resolveClaudeProviderSecrets().env;
+  const childEnv = buildAgentEnv(
+    sharedSecrets,
+    sourceEnv,
+    resolveClaudeEnvOptions(daemonCfg.claudePermissionProfile, sourceEnv),
+  );
+  const timeout = opts?.timeoutMs ?? 5_000;
+  const isWrapper = /\.(cmd|bat)$/i.test(cmd);
+  try {
+    const out = isWrapper
+      ? execFileSync(`"${cmd}"`, ["auth", "status"], {
+          encoding: "utf-8",
+          shell: true,
+          timeout,
+          windowsHide: true,
+          env: childEnv,
+        })
+      : execFileSync(cmd, ["auth", "status"], {
+          encoding: "utf-8",
+          timeout,
+          windowsHide: true,
+          env: childEnv,
+        });
+    return (
+      parseClaudeAuthJson(out) ?? {
+        checked: false,
+        loggedIn: false,
+        error: "unexpected non-JSON auth status output",
+      }
+    );
+  } catch (err) {
+    const e = err as { stdout?: string | Buffer; code?: string; message?: string };
+    const stdoutText =
+      typeof e?.stdout === "string" ? e.stdout : Buffer.isBuffer(e?.stdout) ? e.stdout.toString("utf-8") : "";
+    const parsed = parseClaudeAuthJson(stdoutText);
+    if (parsed) return parsed;
+    const reason = e?.code === "ETIMEDOUT" ? "timed out" : (e?.message?.split("\n")[0] ?? "auth status failed");
+    return { checked: false, loggedIn: false, error: reason.slice(0, 120) };
+  }
 }
 
 const WIRED = new Set<string>(WIRED_RUNTIME_IDS);

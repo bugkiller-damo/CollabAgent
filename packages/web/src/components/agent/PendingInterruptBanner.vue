@@ -113,7 +113,11 @@ function submitCurrent(i: PendingInterruptSummary): void {
           </li>
         </ul>
         <p class="mt-0.5 text-xs text-amber-700/80 dark:text-amber-300/70">
-          <template v-if="decisionButtons(i).length">选择一个决定，或在会话中回复文本按原样恢复 · </template>
+          <template v-if="decisionButtons(i).length">{{
+            i.runtime === "claude"
+              ? "请选择一个决定（仅机主可操作，确认后当前回合立即继续） · "
+              : "选择一个决定，或在会话中回复文本按原样恢复 · "
+          }}</template>
           <template v-else-if="i.threadId && serverId">线程中的回合 · </template>
           <template v-else>在下方回复即视为批准放行 · </template>
           {{ expiryLabel(i) }}

@@ -25,11 +25,11 @@ const emit = defineEmits<{
   requestDelete: [];
 }>();
 
-/** P0-1：claude 权限档位选项（host 待 P0-2 control 协议，仅展示不可选） */
+/** P0-1/P0-2：claude 权限档位选项（whitelist 默认 / host 推荐：白名单外走 Slock 审批卡 / full 高风险） */
 const PERMISSION_MODE_OPTIONS = [
   { value: "whitelist", label: "白名单（默认）" },
+  { value: "host", label: "人工审批（推荐：白名单外弹审批卡）" },
   { value: "full", label: "完全放开（bypassPermissions，高风险）" },
-  { value: "host", label: "人工审批（需 P0-2，未开放）", disabled: true },
 ];
 
 /** 与 ComputerView 创建流程同口径：probe 成功态才进选项 */

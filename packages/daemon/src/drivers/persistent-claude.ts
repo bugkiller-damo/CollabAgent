@@ -1,13 +1,41 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { applyAgentEnv } from "../agent-env-whitelist.js";
+import type { ClaudePermissionMode } from "@collabagent/shared";
+import { applyAgentEnv, resolveClaudeEnvOptions } from "../agent-env-whitelist.js";
+import type { CancelTurnResult } from "../agent-runtime-driver.js";
 import { isValidSessionId } from "../agent-sessions.js";
-import { asClaudeStreamEvent, type ClaudeStreamEvent } from "../claude-stream.js";
+import { asClaudeStreamEvent, type ClaudeStreamEvent, isPlainObject } from "../claude-stream.js";
 import { recordObservedMcpServers } from "../claude-user-mcp.js";
 import { getClaudePermissionArgs } from "../command-presets.js";
 import { resolveClaudeBinary } from "../command-resolver.js";
 import { loadDaemonEnv } from "../config.js";
-import { errMessage } from "../errors.js";
+import { DispatchError, errMessage } from "../errors.js";
+
+/** P0-2：cancelTurn 等待 CLI 回合终态的默认宽限上限（与 bridge WP11 对齐） */
+const CANCEL_TURN_GRACE_MS = 5000;
+
+export interface ClaudeControlRequest {
+  requestId: string;
+  subtype: string;
+  toolName?: string;
+  displayName?: string;
+  toolUseId?: string;
+  description?: string;
+  input?: Record<string, unknown>;
+  decisionReason?: string;
+  requiresUserInteraction?: boolean;
+  raw: Record<string, unknown>;
+}
+
+export type ClaudeControlDecision =
+  | { behavior: "allow"; updatedInput?: Record<string, unknown> }
+  | { behavior: "deny"; message?: string };
+
+export type ClaudeControlClearReason = "resolved" | "timeout" | "cancelled" | "exit";
+
+export interface PersistentTurnOutcome {
+  cancelled?: boolean;
+}
 
 // A1.2：Windows 的 .cmd/.bat shim 与裸命令名必须经 shell 启动；已解析到真实
 // 可执行文件（或非 Windows）时直接 spawn，避开 cmd.exe 引号转义层（评估 2.4）。
@@ -35,8 +63,8 @@ export interface PersistentClaudeOpts {
   label?: string; // 日志用
   /** A1.1：runtime_profile.model（web 端 sonnet/opus/haiku 选择）→ --model */
   model?: string;
-  /** P0-1：生效权限档位（undefined/whitelist = --allowedTools；full = bypassPermissions） */
-  permissionMode?: "whitelist" | "full";
+  /** P0-1/P0-2：生效权限档位（undefined/whitelist = --allowedTools；host = +stdio 审批；full = bypassPermissions） */
+  permissionMode?: ClaudePermissionMode;
   /** P0-3：`--mcp-config` 文件路径（slockDir()/mcp/<agent>.json；不写 cwd .mcp.json） */
   mcpConfigFile?: string;
   /** P0-3：`--add-dir` 目录列表（扩展读侧 working-dir 范围） */
@@ -57,12 +85,21 @@ export interface PersistentClaudeOpts {
   /** A2：resume 早退判定窗口（默认 SLOCK_RESUME_GRACE_MS=3000；测试可调小） */
   resumeGraceMs?: number;
   turnTimeoutMs?: number; // 单回合卡死保护（默认 300s，SLOCK_PERSISTENT_TURN_MS 覆盖）
+  /** P0-2：host 审批挂起超时（默认 10min，SLOCK_APPROVAL_TIMEOUT_MS 覆盖；超时自动 deny 解挂） */
+  approvalTimeoutMs?: number;
+  /** P0-2：cancelTurn 等待 CLI 吐出 result 的宽限（默认 5s；测试可调小） */
+  cancelGraceMs?: number;
   startupDelayMs?: number; // 启动后等待时间（默认 1s）
   /**
    * B1：每个解析出的 stream-json 事件回调（观察帧数据源）。
    * 回调抛错由 driver 吞掉——观察是旁路，不能影响主链路。
+   * P0-2：当本回合因主动 cancelTurn 结束时，meta.turnCancelled=true 供 normalizer 映射 status="cancelled"。
    */
-  onStreamEvent?: (ev: ClaudeStreamEvent) => void;
+  onStreamEvent?: (ev: ClaudeStreamEvent, meta?: { turnCancelled?: boolean }) => void;
+  /** P0-2：host 档收到 CLI 的 `control_request`（`can_use_tool` / `AskUserQuestion`）时触发 */
+  onControlRequest?: (req: ClaudeControlRequest) => void;
+  /** P0-2：挂起的 `control_request` 已被应答/超时/取消/进程退出清理时通知上层同步移除审批卡 */
+  onControlCleared?: (requestId: string, reason: ClaudeControlClearReason) => void;
   /**
    * 当前进程退出回调（崩溃 / OOM / 外部 kill）。headless 路径的回合边界靠
    * result 事件，但进程死了就不会有 result——上层靠这个回调把状态机从
@@ -79,12 +116,16 @@ export interface PersistentClaudeOpts {
 // 进程保持温热，逐条把用户消息写入 stdin，避免每条消息冷启动。串行执行（一回合结束再发下一条）。
 interface QueuedTurn {
   text: string;
-  resolve: () => void;
+  resolve: (outcome: PersistentTurnOutcome) => void;
   reject: (err: Error) => void;
   /** 回合进入 in-flight 时绑定的进程代次；排队中为 undefined。 */
   gen?: number;
   /** 防止 timeout / error / exit / result 多路径重复 settle。 */
   settled?: boolean;
+  /** P0-2：本回合已发送过 `control_request(interrupt)`（幂等防重发 + result 终态映射） */
+  cancelSent?: boolean;
+  /** P0-2：cancelTurn 挂载的结算观察者（ok=true 表示经 resolve 收口，false 表示 reject） */
+  settleWaiters?: Array<(ok: boolean) => void>;
 }
 
 export class PersistentClaude {
@@ -125,6 +166,10 @@ export class PersistentClaude {
   private buf = "";
   private turnTimer: ReturnType<typeof setTimeout> | null = null;
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
+  /** P0-2：本实例出向 control_request 递增序号 */
+  private ctrlSeq = 0;
+  /** P0-2：当前回合挂起等待机主应答的入向 `control_request`（requestId → 条目） */
+  private pendingControls = new Map<string, { req: ClaudeControlRequest; timer: ReturnType<typeof setTimeout> }>();
   alive = false;
 
   constructor(private opts: PersistentClaudeOpts) {
@@ -167,10 +212,20 @@ export class PersistentClaude {
     return this.proc === proc && this.procGen === gen;
   }
 
-  private settleTurn(turn: QueuedTurn | null | undefined, action: "resolve" | "reject", err?: Error): void {
+  private settleTurn(
+    turn: QueuedTurn | null | undefined,
+    action: "resolve" | "reject",
+    err?: Error,
+    outcome: PersistentTurnOutcome = {},
+  ): void {
     if (!turn || turn.settled) return;
     turn.settled = true;
-    if (action === "resolve") turn.resolve();
+    const ok = action === "resolve";
+    if (turn.settleWaiters) {
+      for (const w of turn.settleWaiters) w(ok);
+      turn.settleWaiters = undefined;
+    }
+    if (ok) turn.resolve(outcome);
     else turn.reject(err ?? new Error("persistent turn failed"));
   }
 
@@ -230,7 +285,11 @@ export class PersistentClaude {
     if (this.opts.systemPromptFile && existsSync(this.opts.systemPromptFile)) {
       args.push("--append-system-prompt-file", this.opts.systemPromptFile);
     }
-    const env = applyAgentEnv(this.opts.env, `Persistent${this.opts.label ? " " + this.opts.label : ""}`);
+    const env = applyAgentEnv(
+      this.opts.env,
+      `Persistent${this.opts.label ? " " + this.opts.label : ""}`,
+      resolveClaudeEnvOptions(this.opts.permissionMode),
+    );
     this.procGen += 1;
     const gen = this.procGen;
     try {
@@ -395,15 +454,65 @@ export class PersistentClaude {
     b.proc.off("error", b.onError);
   }
 
-  private cleanup() {
+  private clearTurnTimer(): void {
     if (this.turnTimer) {
       clearTimeout(this.turnTimer);
       this.turnTimer = null;
     }
+  }
+
+  private clearAllPendingControls(reason: ClaudeControlClearReason): void {
+    if (this.pendingControls.size === 0) return;
+    const ids = [...this.pendingControls.keys()];
+    for (const [, entry] of this.pendingControls) {
+      clearTimeout(entry.timer);
+    }
+    this.pendingControls.clear();
+    for (const id of ids) {
+      try {
+        this.opts.onControlCleared?.(id, reason);
+      } catch {
+        /* 旁路回调抛错不影响主链路 */
+      }
+    }
+  }
+
+  private writeControlResponse(
+    requestId: string,
+    decision: ClaudeControlDecision,
+    fallbackInput?: Record<string, unknown>,
+  ): boolean {
+    const stdin = this.proc?.stdin;
+    if (!stdin || !this.alive) return false;
+    const responsePayload =
+      decision.behavior === "allow"
+        ? { behavior: "allow", updatedInput: decision.updatedInput ?? fallbackInput ?? {} }
+        : { behavior: "deny", message: decision.message || "Denied by owner in Slock" };
+    const line =
+      JSON.stringify({
+        type: "control_response",
+        response: {
+          subtype: "success",
+          request_id: requestId,
+          response: responsePayload,
+        },
+      }) + "\n";
+    try {
+      stdin.write(line);
+      return true;
+    } catch (err) {
+      console.warn(`${this.tag()} control_response write failed:`, errMessage(err));
+      return false;
+    }
+  }
+
+  private cleanup() {
+    this.clearTurnTimer();
     if (this.startupTimer) {
       clearTimeout(this.startupTimer);
       this.startupTimer = null;
     }
+    this.clearAllPendingControls("exit");
     this.detachProcListeners();
     this.proc = null;
     this.alive = false;
@@ -415,10 +524,120 @@ export class PersistentClaude {
   // 入队一条用户消息（串行执行）。返回回合级 Promise：
   // result 事件 → resolve；进程 mid-turn 退出 / spawn 失败 → reject（供 A1 队列重试）。
   send(userText: string): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
+    return this.sendTurn(userText).then(() => undefined);
+  }
+
+  /** P0-2：回合级发送并携带完整终态元数据（cancelled=true 供 claude-runtime 映射 status="cancelled"） */
+  sendTurn(userText: string): Promise<PersistentTurnOutcome> {
+    return new Promise<PersistentTurnOutcome>((resolve, reject) => {
       this.queue.push({ text: userText, resolve, reject });
       this.pump();
     });
+  }
+
+  /**
+   * P0-2：机主应答挂起的 `can_use_tool` / `AskUserQuestion`。
+   * 返回 true 表示已成功写入 stdin；所有挂起项清空后自动恢复沉默看门狗。
+   */
+  resolveControl(requestId: string, decision: ClaudeControlDecision): boolean {
+    const entry = this.pendingControls.get(requestId);
+    if (!entry) return false;
+    clearTimeout(entry.timer);
+    this.pendingControls.delete(requestId);
+    const ok = this.writeControlResponse(requestId, decision, entry.req.input);
+    try {
+      this.opts.onControlCleared?.(requestId, "resolved");
+    } catch {
+      /* ignore */
+    }
+    if (this.busy && this.pendingControls.size === 0) {
+      this.armTurnTimer();
+    }
+    return ok;
+  }
+
+  /** P0-2：驳回当前挂起的全部 `control_request`（发 deny 解挂 CLI，不杀会话） */
+  dismissControls(message = "Dismissed by owner in Slock"): boolean {
+    if (this.pendingControls.size === 0) return false;
+    const ids = [...this.pendingControls.keys()];
+    let any = false;
+    for (const id of ids) {
+      if (this.resolveControl(id, { behavior: "deny", message })) any = true;
+    }
+    return any;
+  }
+
+  /**
+   * P0-2：停止当前回合但保留温进程（对齐 bridge WP11 契约）：
+   * - 无活动回合 → `"idle"`；
+   * - 向 stdin 写 `control_request(subtype:"interrupt")`（同回合幂等只发一次），
+   *   清理所有挂起审批；宽限期内收到 `result`（2.1.325 实测 ~50-400ms 返回
+   *   `error_during_execution`）→ 回合以 `{ cancelled: true }` 正常收口，返回 `"cancelled"`；
+   * - 进程中途死亡 / 宽限超时 → 杀进程并 reject（`agent-stopped` 不触发 A1 重试），返回 `"killed"`。
+   */
+  async cancelTurn(_reason: string): Promise<CancelTurnResult> {
+    const turn = this.activeTurn;
+    if (!turn || turn.settled) return "idle";
+    if (!this.proc || !this.alive || !this.proc.stdin) return "killed";
+    if (!turn.cancelSent) {
+      turn.cancelSent = true;
+      // 2.1.325 实测：发 interrupt 会立即在 CLI 侧取消挂起的 can_use_tool（~51ms），无需再补 deny
+      this.clearAllPendingControls("cancelled");
+      const reqId = `int_${++this.ctrlSeq}`;
+      const frame =
+        JSON.stringify({ type: "control_request", request_id: reqId, request: { subtype: "interrupt" } }) + "\n";
+      try {
+        this.proc.stdin.write(frame);
+      } catch (err) {
+        const proc = this.proc;
+        this.activeTurn = null;
+        this.settleTurn(
+          turn,
+          "reject",
+          new DispatchError("agent-stopped", `stdin write failed on interrupt: ${errMessage(err)}`),
+        );
+        this.cleanup();
+        try {
+          proc?.kill();
+        } catch {
+          /* ignore */
+        }
+        this.pump();
+        return "killed";
+      }
+    }
+    const grace = this.opts.cancelGraceMs ?? CANCEL_TURN_GRACE_MS;
+    let settledAs: "resolved" | "rejected" | null = null;
+    await new Promise<void>((res) => {
+      const timer = setTimeout(() => {
+        if (settledAs === null) res();
+      }, grace);
+      (turn.settleWaiters ??= []).push((ok) => {
+        settledAs = ok ? "resolved" : "rejected";
+        clearTimeout(timer);
+        res();
+      });
+    });
+    if (settledAs === "resolved") return "cancelled";
+    if (settledAs === "rejected") return "killed";
+    // 宽限超时：CLI 未吐出 result → 杀进程兜底；用非重试码 agent-stopped 防止已取消消息被 A1 重投
+    if (this.activeTurn === turn && !turn.settled) {
+      const proc = this.proc;
+      this.activeTurn = null;
+      this.settleTurn(
+        turn,
+        "reject",
+        new DispatchError("agent-stopped", `cancelTurn not answered within ${grace}ms — killing claude process`),
+      );
+      this.cleanup();
+      try {
+        proc?.kill();
+      } catch {
+        /* ignore */
+      }
+      this.pump();
+    }
+    return "killed";
   }
 
   private pump(): void {
@@ -469,16 +688,17 @@ export class PersistentClaude {
    * 已知边界：单个超大 thinking block 若超过阈值无输出会被误杀——真遇到了
    * 调大 SLOCK_PERSISTENT_TURN_MS，不要改回绝对时长。
    *
+   * P0-2：当存在挂起的 host 审批（`pendingControls.size > 0`）时，沉默看门狗暂停，
+   * 改由每条审批各自的 `approvalTimeoutMs` 接管（超时自动 deny 解挂，不误杀进程）。
+   *
    * P0.1：超时只负责 settle 当前回合 + cleanup + kill。后续 pump 可以立刻换
    * 新进程；旧进程迟到的 exit/error/stdout 凭 gen 校验全部忽略。
    * 不在这里调 onExit——send() reject 后由 dispatch catch 解封状态机；若此时
    * 已有新回合 in-flight，onExit 会误伤它。
    */
   private armTurnTimer(): void {
-    if (this.turnTimer) {
-      clearTimeout(this.turnTimer);
-      this.turnTimer = null;
-    }
+    this.clearTurnTimer();
+    if (this.pendingControls.size > 0) return;
     const timeout = this.opts.turnTimeoutMs ?? loadDaemonEnv().persistentTurnMs;
     const turn = this.activeTurn;
     const gen = this.procGen;
@@ -502,6 +722,73 @@ export class PersistentClaude {
     }, timeout);
   }
 
+  /** P0-2：处理 CLI 发来的 `control_request`（如 `can_use_tool` / `AskUserQuestion`） */
+  private handleInboundControlRequest(parsed: Record<string, unknown>): void {
+    this.spawnSawEvent = true;
+    const requestId = typeof parsed.request_id === "string" ? parsed.request_id : "";
+    const reqObj = isPlainObject(parsed.request) ? parsed.request : null;
+    if (!requestId || !reqObj) return;
+    const subtype = typeof reqObj.subtype === "string" ? reqObj.subtype : "";
+    if (
+      subtype !== "can_use_tool" ||
+      this.opts.permissionMode !== "host" ||
+      !this.opts.onControlRequest ||
+      !this.activeTurn ||
+      this.activeTurn.cancelSent
+    ) {
+      this.writeControlResponse(requestId, {
+        behavior: "deny",
+        message: "Permission prompt denied (no interactive host handler)",
+      });
+      return;
+    }
+    const ctrlReq: ClaudeControlRequest = {
+      requestId,
+      subtype,
+      toolName: typeof reqObj.tool_name === "string" ? reqObj.tool_name : undefined,
+      displayName: typeof reqObj.display_name === "string" ? reqObj.display_name : undefined,
+      toolUseId: typeof reqObj.tool_use_id === "string" ? reqObj.tool_use_id : undefined,
+      description: typeof reqObj.description === "string" ? reqObj.description : undefined,
+      input: isPlainObject(reqObj.input) ? reqObj.input : undefined,
+      decisionReason: typeof reqObj.decision_reason === "string" ? reqObj.decision_reason : undefined,
+      requiresUserInteraction:
+        typeof reqObj.requires_user_interaction === "boolean" ? reqObj.requires_user_interaction : undefined,
+      raw: reqObj,
+    };
+    // 审批挂起期间暂停 300s 沉默看门狗，换挂单条审批超时（到期自动 deny 解挂，不杀进程）
+    this.clearTurnTimer();
+    const approvalTimeout = this.opts.approvalTimeoutMs ?? loadDaemonEnv().approvalTimeoutMs;
+    const gen = this.procGen;
+    const timer = setTimeout(() => {
+      if (this.procGen !== gen || !this.pendingControls.has(requestId)) return;
+      this.pendingControls.delete(requestId);
+      console.warn(
+        `${this.tag()} approval ${requestId.slice(0, 8)} timed out after ${approvalTimeout}ms, auto-denying`,
+      );
+      this.writeControlResponse(requestId, { behavior: "deny", message: "Approval timed out in Slock" }, ctrlReq.input);
+      try {
+        this.opts.onControlCleared?.(requestId, "timeout");
+      } catch {
+        /* ignore */
+      }
+      if (this.busy && this.pendingControls.size === 0) {
+        this.armTurnTimer();
+      }
+    }, approvalTimeout);
+    this.pendingControls.set(requestId, { req: ctrlReq, timer });
+    try {
+      this.opts.onControlRequest(ctrlReq);
+    } catch (err) {
+      console.warn(`${this.tag()} onControlRequest threw, auto-denying:`, errMessage(err));
+      clearTimeout(timer);
+      this.pendingControls.delete(requestId);
+      this.writeControlResponse(requestId, { behavior: "deny", message: "Host approval handler error" }, ctrlReq.input);
+      if (this.busy && this.pendingControls.size === 0) {
+        this.armTurnTimer();
+      }
+    }
+  }
+
   private onStdout(chunk: string): void {
     this.buf += chunk;
     // 防无换行异常输出无限增长，最多保留尾部 1MB
@@ -517,18 +804,31 @@ export class PersistentClaude {
       if (!line) continue;
       try {
         const parsed: unknown = JSON.parse(line);
-        // 不活跃超时续命：回合进行中任何合法 JSON 行都重置计时（见 armTurnTimer 注释）。
+        // P0-2：control_request / control_response 在 stream-json 窄联合之外先拦截处理
+        if (isPlainObject(parsed)) {
+          if (parsed.type === "control_request") {
+            this.handleInboundControlRequest(parsed);
+            continue;
+          }
+          if (parsed.type === "control_response") {
+            this.spawnSawEvent = true;
+            if (this.busy && this.pendingControls.size === 0) this.armTurnTimer();
+            continue;
+          }
+        }
+        // 不活跃超时续命：回合进行中且无挂起审批时，任何合法 JSON 行都重置计时（见 armTurnTimer 注释）。
         // 重置刻意发生在 asClaudeStreamEvent 收窄之前——Claude Code 2.1.274 的
         // `tool_progress` 心跳（长 Bash 约 30s 一次）不在已知联合内，若先收窄
         // 再重置，长工具会被误判沉默而误杀。
-        if (this.busy) this.armTurnTimer();
+        if (this.busy && this.pendingControls.size === 0) this.armTurnTimer();
         const ev = asClaudeStreamEvent(parsed);
         if (ev) {
           // A2：resume 的进程首个流事件就是 error = 会话没打开（坏 --resume 的
           // 另一种失败形态，与「宽限期内退出」等价）。清 id、杀进程、在途回合
           // 回队——pump 换全新会话。该 error 事件不上抛：尤其 result 形 error
           // 会被当成回合边界误 resolve 在途回合。
-          if (this.spawnResumeId && !this.spawnSawEvent && isStreamErrorEvent(ev)) {
+          // P0-2：若本回合已主动发过 cancelSent，首事件 error_during_execution 是中断结果而非坏 resume。
+          if (this.spawnResumeId && !this.spawnSawEvent && !this.activeTurn?.cancelSent && isStreamErrorEvent(ev)) {
             this.discardFailedResume("first stream event is an error");
             const turn = this.activeTurn;
             this.activeTurn = null;
@@ -570,25 +870,26 @@ export class PersistentClaude {
               /* 观察旁路不影响主链路 */
             }
           }
+          const turnCancelled = Boolean(
+            ev.type === "result" && this.activeTurn?.cancelSent && ev.subtype !== "success",
+          );
           if (this.opts.onStreamEvent) {
             try {
-              this.opts.onStreamEvent(ev);
+              this.opts.onStreamEvent(ev, turnCancelled ? { turnCancelled: true } : undefined);
             } catch {
               /* 观察旁路抛错不影响主链路 */
             }
           }
-        }
-        if (ev?.type === "result") {
-          // 一个用户回合结束——resolve 回合 Promise（A1 队列的 in-flight 至此完结）
-          if (this.turnTimer) {
-            clearTimeout(this.turnTimer);
-            this.turnTimer = null;
+          if (ev.type === "result") {
+            // 一个用户回合结束——resolve 回合 Promise（A1 队列的 in-flight 至此完结）
+            this.clearTurnTimer();
+            this.clearAllPendingControls("exit");
+            const turn = this.activeTurn;
+            this.activeTurn = null;
+            this.busy = false;
+            this.settleTurn(turn, "resolve", undefined, turnCancelled ? { cancelled: true } : {});
+            this.pump();
           }
-          const turn = this.activeTurn;
-          this.activeTurn = null;
-          this.busy = false;
-          this.settleTurn(turn, "resolve");
-          this.pump();
         }
       } catch {
         /* 非 JSON 行忽略 */

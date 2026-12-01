@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   COMMAND_PRESETS,
   DEFAULT_AGENT_ALLOWED_TOOLS,
@@ -135,21 +135,30 @@ describe("command-presets", () => {
       }
     });
 
-    it("resolveClaudePermissionMode：未请求时吃 env 默认；host 回落 whitelist 且只 warn 一次", () => {
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    it("P0-2：host 档输出 --allowedTools + --permission-prompt-tool stdio；stdioControl:false 退回纯白名单", () => {
+      delete process.env.SLOCK_AGENT_ALLOWED_TOOLS;
+      expect(getClaudePermissionArgs({ mode: "host" })).toEqual([
+        `--allowedTools=${DEFAULT_AGENT_ALLOWED_TOOLS}`,
+        "--permission-prompt-tool",
+        "stdio",
+      ]);
+      expect(getClaudePermissionArgs({ mode: "host", stdioControl: false })).toEqual([
+        `--allowedTools=${DEFAULT_AGENT_ALLOWED_TOOLS}`,
+      ]);
+    });
+
+    it("resolveClaudePermissionMode：未请求时吃 env 默认；whitelist/host/full 三档全生效", () => {
       try {
         delete process.env.SLOCK_CLAUDE_PERMISSION_PROFILE;
         expect(resolveClaudePermissionMode(undefined)).toBe("whitelist");
         process.env.SLOCK_CLAUDE_PERMISSION_PROFILE = "full";
         expect(resolveClaudePermissionMode(undefined)).toBe("full");
+        process.env.SLOCK_CLAUDE_PERMISSION_PROFILE = "host";
+        expect(resolveClaudePermissionMode(undefined)).toBe("host");
         expect(resolveClaudePermissionMode("whitelist")).toBe("whitelist");
         delete process.env.SLOCK_CLAUDE_PERMISSION_PROFILE;
-        expect(resolveClaudePermissionMode("host")).toBe("whitelist");
-        resolveClaudePermissionMode("host");
-        const hostWarns = warn.mock.calls.filter((c) => String(c[0]).includes("P0-2"));
-        expect(hostWarns.length).toBeLessThanOrEqual(1);
+        expect(resolveClaudePermissionMode("host")).toBe("host");
       } finally {
-        warn.mockRestore();
         delete process.env.SLOCK_CLAUDE_PERMISSION_PROFILE;
       }
     });

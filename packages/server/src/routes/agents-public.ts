@@ -442,16 +442,12 @@ export async function agentPublicRoutes(app: FastifyInstance) {
       // Phase 1：runtime_profile 整体重写时保留未提及的键——只改 model 不能抹掉
       // 已存的 entrypoint；entrypoint: null/"" 视为显式清除。
       const prevRp = parseRuntimeProfile(existing.rows[0]?.runtime_profile);
-      // P0-1：permissionMode 档位解析——undefined 沿用存量，null/"" 显式清除回默认；
-      // host 依赖 P0-2 control 协议暂未开放；其余非法值 400。
+      // P0-1/P0-2：permissionMode 档位解析——undefined 沿用存量，null/"" 显式清除回默认；
+      // whitelist / host / full 全开放；其余非法值 400。
       let nextPermissionMode: ClaudePermissionMode | undefined;
       if (permissionMode === undefined) nextPermissionMode = prevRp.permissionMode;
       else if (permissionMode === null || permissionMode === "") nextPermissionMode = undefined;
-      else if (permissionMode === "host") {
-        return reply
-          .status(400)
-          .send({ error: "permissionMode host not supported yet", code: "permission_mode_unsupported" });
-      } else {
+      else {
         const pm = parseClaudePermissionMode(permissionMode);
         if (!pm) {
           return reply.status(400).send({ error: "invalid permissionMode", code: "permission_mode_invalid" });

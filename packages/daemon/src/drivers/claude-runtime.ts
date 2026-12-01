@@ -12,11 +12,169 @@
  */
 
 import { createSessionCostDelta } from "../agent-cost-tracker.js";
+import type { DispatchKind } from "../agent-dispatch-queue.js";
 import type { AgentRuntimeDriver, AgentRuntimeOpenOptions, AgentRuntimeSession } from "../agent-runtime-driver.js";
 import type { AgentRuntimeEvent } from "../agent-runtime-events.js";
 import { claudePrint } from "../claude-print.js";
 import { type ClaudeStreamEvent, isPlainObject } from "../claude-stream.js";
-import { PersistentClaude } from "./persistent-claude.js";
+import { loadDaemonEnv } from "../config.js";
+import type { SarpInterruptOptions, SarpResumeDecision } from "../sarp-protocol.js";
+import { type ClaudeControlDecision, type ClaudeControlRequest, PersistentClaude } from "./persistent-claude.js";
+
+interface AskQuestionOption {
+  label: string;
+  description?: string;
+}
+
+interface AskQuestionItem {
+  question: string;
+  header?: string;
+  options: AskQuestionOption[];
+}
+
+function parseAskQuestions(input: Record<string, unknown> | undefined): AskQuestionItem[] {
+  const raw = input?.questions;
+  if (!Array.isArray(raw)) return [];
+  const out: AskQuestionItem[] = [];
+  for (const q of raw) {
+    if (!isPlainObject(q) || typeof q.question !== "string" || !q.question.trim()) continue;
+    const opts: AskQuestionOption[] = [];
+    if (Array.isArray(q.options)) {
+      for (const o of q.options) {
+        if (isPlainObject(o) && typeof o.label === "string" && o.label.trim()) {
+          opts.push({
+            label: o.label.trim(),
+            ...(typeof o.description === "string" && o.description.trim() ? { description: o.description.trim() } : {}),
+          });
+        }
+      }
+    }
+    out.push({
+      question: q.question.trim(),
+      ...(typeof q.header === "string" && q.header.trim() ? { header: q.header.trim() } : {}),
+      options: opts,
+    });
+  }
+  return out;
+}
+
+function matchAnswerToOption(rawAnswer: string, options: AskQuestionOption[]): string {
+  const trimmed = rawAnswer.trim();
+  if (!trimmed || options.length === 0) return trimmed;
+  // 支持输入序号（"1"、"2"）直接命中选项 label
+  if (/^\d+$/.test(trimmed)) {
+    const idx = Number(trimmed) - 1;
+    if (idx >= 0 && idx < options.length) return options[idx]!.label;
+  }
+  const lower = trimmed.toLowerCase();
+  const exact = options.find((o) => o.label.toLowerCase() === lower);
+  return exact ? exact.label : trimmed;
+}
+
+/**
+ * P0-2：Claude `control_request` → Slock 审批面 `prompt` + `options`（纯函数，单测直测）。
+ * - `AskUserQuestion`：展示问题与编号选项，声明 `["respond", "reject"]`；
+ * - 常规 `can_use_tool`（Write/Bash/ExitPlanMode/跨目录 Read/MCP 等）：展示工具名与描述，声明 `["approve", "reject"]`。
+ */
+export function formatClaudeControlPrompt(req: ClaudeControlRequest): {
+  prompt: string;
+  options: SarpInterruptOptions;
+} {
+  if (req.toolName === "AskUserQuestion") {
+    const questions = parseAskQuestions(req.input);
+    const parts = questions.map((q, qi) => {
+      const prefix = questions.length > 1 ? `${qi + 1}. ` : "";
+      if (q.options.length === 0) return `${prefix}${q.question}`;
+      const optStr = q.options
+        .map((o, oi) => `${oi + 1}) ${o.label}${o.description ? ` — ${o.description}` : ""}`)
+        .join("；");
+      return `${prefix}${q.question}（可选：${optStr}）`;
+    });
+    const prompt = parts.length > 0 ? `提问：${parts.join(" ｜ ")}` : "Agent 请求你的补充回复";
+    return {
+      prompt,
+      options: {
+        decisions: ["respond", "reject"],
+        actions: [
+          {
+            name: "AskUserQuestion",
+            args: req.input,
+            ...(req.description ? { description: req.description } : {}),
+          },
+        ],
+      },
+    };
+  }
+
+  const label = req.displayName || req.toolName || "tool";
+  const desc = req.description ? `（${req.description}）` : "";
+  const reason = req.decisionReason ? ` [${req.decisionReason}]` : "";
+  return {
+    prompt: `允许执行 ${label}${desc}？${reason}`,
+    options: {
+      decisions: ["approve", "reject"],
+      actions: [
+        {
+          name: req.toolName || "tool",
+          args: req.input,
+          ...(req.description ? { description: req.description } : {}),
+        },
+      ],
+    },
+  };
+}
+
+/**
+ * P0-2：Slock 结构化审批决定 → Claude `control_response` 载荷（纯函数，单测直测）。
+ */
+export function mapSarpDecisionToClaudeControl(
+  req: ClaudeControlRequest,
+  decision: SarpResumeDecision,
+): ClaudeControlDecision {
+  if (decision.type === "reject") {
+    return { behavior: "deny", message: decision.message || "Denied by owner in Slock" };
+  }
+  if (decision.type === "edit") {
+    return {
+      behavior: "allow",
+      updatedInput: isPlainObject(decision.args) ? decision.args : (req.input ?? {}),
+    };
+  }
+  if (req.toolName === "AskUserQuestion") {
+    const questions = parseAskQuestions(req.input);
+    const answers: Record<string, string> = {};
+    if (decision.type === "respond") {
+      if (questions.length <= 1) {
+        if (questions[0]) {
+          answers[questions[0].question] = matchAnswerToOption(decision.message, questions[0].options);
+        }
+      } else {
+        // 多问题支持按换行或分号分段作答；未分段时所有问题填同一回复
+        const segments = decision.message
+          .split(/[\n;；]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        questions.forEach((q, idx) => {
+          const seg = segments.length === questions.length ? segments[idx]! : decision.message;
+          answers[q.question] = matchAnswerToOption(seg, q.options);
+        });
+      }
+    } else {
+      // approve 兜底：每题默认选第一项
+      for (const q of questions) {
+        answers[q.question] = q.options[0]?.label ?? "Approved";
+      }
+    }
+    return {
+      behavior: "allow",
+      updatedInput: { ...(req.input ?? {}), answers },
+    };
+  }
+  return {
+    behavior: "allow",
+    updatedInput: req.input ?? {},
+  };
+}
 
 /** result 事件上的数值字段：数字或数字字符串照收，缺失/非法 → null（不填 0 冒充已计量）。 */
 const asFiniteNumber = (v: unknown): number | null => {
@@ -35,7 +193,7 @@ const blockText = (content: unknown): string => {
 };
 
 export interface ClaudeEventNormalizer {
-  normalize(agentName: string, ev: ClaudeStreamEvent): AgentRuntimeEvent[];
+  normalize(agentName: string, ev: ClaudeStreamEvent, meta?: { turnCancelled?: boolean }): AgentRuntimeEvent[];
   /** 清该 agent 的成本基线（session 被停/回收后新进程按首条累计原值记账）。 */
   forget(agentName: string): void;
 }
@@ -43,7 +201,7 @@ export interface ClaudeEventNormalizer {
 export const createClaudeEventNormalizer = (): ClaudeEventNormalizer => {
   const costDelta = createSessionCostDelta();
   return {
-    normalize(agentName, ev) {
+    normalize(agentName, ev, meta) {
       switch (ev?.type) {
         case "system":
           return [
@@ -96,7 +254,7 @@ export const createClaudeEventNormalizer = (): ClaudeEventNormalizer => {
           return [
             {
               type: "turn.end",
-              status: ev.subtype === "success" ? "success" : "error",
+              status: meta?.turnCancelled ? "cancelled" : ev.subtype === "success" ? "success" : "error",
               subtype: ev.subtype,
               result: ev.result == null ? undefined : String(ev.result),
               usage: {
@@ -171,13 +329,20 @@ export const createClaudeRuntimeDriver = (): AgentRuntimeDriver => {
       if (options.mode === "oneshot") {
         return createClaudeOneshotSession(options, normalizer);
       }
+      let activeTurnCtx: {
+        conversationId: string;
+        channel?: string;
+        threadId?: string;
+        kind?: DispatchKind;
+      } | null = null;
+      const liveRequests = new Map<string, ClaudeControlRequest>();
       const pc = new PersistentClaude({
         cwd: options.cwd,
         systemPromptFile: options.systemPromptFile,
         env: options.env,
         label: options.label,
         model: options.model,
-        // P0-1：生效权限档位（undefined = whitelist 语义，argv 不变）
+        // P0-1/P0-2：生效权限档位（undefined = whitelist 语义，host 启用 stdio control）
         permissionMode: options.permissionMode,
         // P0-3：MCP/目录/effort 注入（P0-3 起 .mcp.json 改写经 --mcp-config）
         mcpConfigFile: options.mcpConfigFile,
@@ -186,20 +351,58 @@ export const createClaudeRuntimeDriver = (): AgentRuntimeDriver => {
         // A2：温启动——resumeSessionRef → --resume（来源 daemon-agent-sessions.json）
         resumeSessionId: options.resumeSessionRef,
         onResumeFailed: options.onResumeFailed,
-        onStreamEvent: (ev) => {
-          for (const normalized of normalizer.normalize(options.agentName, ev)) {
+        onStreamEvent: (ev, meta) => {
+          for (const normalized of normalizer.normalize(options.agentName, ev, meta)) {
             options.onEvent(normalized);
           }
         },
+        onControlRequest: (req) => {
+          liveRequests.set(req.requestId, req);
+          const { prompt, options: promptOpts } = formatClaudeControlPrompt(req);
+          options.onLiveInterrupt?.({
+            interruptId: req.requestId,
+            prompt,
+            options: promptOpts,
+            expiresAt: Date.now() + loadDaemonEnv().approvalTimeoutMs,
+          });
+        },
+        onControlCleared: (requestId) => {
+          liveRequests.delete(requestId);
+          options.onLiveInterruptCleared?.(requestId);
+        },
         onExit: options.onExit,
       });
-      // Phase 2：契约统一为 send(AgentTurnRequest)——Claude 只用 prompt，
-      // turnId/conversationId/resume 是 bridge runtime 的概念。
       // 实例本身即 session（dispatch 以实例身份做复用/失效判定），own-property
-      // 遮蔽 send——只在 adapter 作用域内生效，类签名不变。
+      // 挂载适配器方法——类上的 cancelTurn / stop 保持直通。
       const innerSend = pc.send.bind(pc);
-      (pc as unknown as AgentRuntimeSession).send = (request) => innerSend(request.prompt);
-      return pc as unknown as AgentRuntimeSession;
+      const session = pc as unknown as AgentRuntimeSession;
+      session.send = async (request) => {
+        activeTurnCtx = {
+          conversationId: request.conversationId,
+          channel: request.source.channel,
+          threadId: request.source.threadId,
+          kind: request.source.kind,
+        };
+        try {
+          if (typeof pc.sendTurn === "function") {
+            const out = await pc.sendTurn(request.prompt);
+            return out?.cancelled ? { status: "cancelled" } : undefined;
+          }
+          await innerSend(request.prompt);
+          return undefined;
+        } finally {
+          activeTurnCtx = null;
+          liveRequests.clear();
+        }
+      };
+      session.resolveLiveInterrupt = (interruptId, decision) => {
+        const req = liveRequests.get(interruptId);
+        if (!req) return false;
+        return pc.resolveControl(interruptId, mapSarpDecisionToClaudeControl(req, decision));
+      };
+      session.dismissLiveInterrupts = (message) => pc.dismissControls(message);
+      session.getActiveTurnContext = () => activeTurnCtx;
+      return session;
     },
     forgetAgent(agentName) {
       normalizer.forget(agentName);

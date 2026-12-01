@@ -591,7 +591,11 @@ export function registerRuntime(parent: Command) {
       if (!result.ok) process.exitCode = 1;
     });
 
-  const secret = parent.command("secret").description("Local secret store (values never leave this machine)");
+  const secret = parent
+    .command("secret")
+    .description(
+      "Local secret store (values never leave this machine; use bucket 'claude' or 'claude:<agent>' for Claude provider keys)",
+    );
 
   secret
     .command("list [entrypoint]")

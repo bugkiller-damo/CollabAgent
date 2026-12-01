@@ -8,9 +8,10 @@ import { createAgentRuntime, type IAgentRuntime } from "./agent-runtime.js";
 import type { PendingRuntimeInterrupt } from "./agent-runtime-interrupt-store.js";
 import { createJsonAgentSessionStore, defaultAgentSessionStorePath } from "./agent-session-store.js";
 import { createJsonThreadSessionStore, defaultThreadSessionStorePath } from "./agent-thread-sessions.js";
+import { inspectClaudeSecretStore } from "./claude-provider-env.js";
 import { loadDaemonEnv } from "./config.js";
 import { type CostReporter, createCostReporter } from "./cost-reporter.js";
-import { probeClaude } from "./drivers/probe.js";
+import { probeClaude, probeClaudeAuth } from "./drivers/probe.js";
 import { errMessage } from "./errors.js";
 import { dispatchDaemonMessage, type HandlerContext, parseWsToDaemonMessage } from "./handlers/index.js";
 import { createLiveRunRegistry } from "./live-run-registry.js";
@@ -358,7 +359,14 @@ export class DaemonCore {
    */
   private sendInterruptsState(records?: PendingRuntimeInterrupt[]): void {
     const now = Date.now();
-    const list = records ?? this.runtime.__getInterruptStore().list();
+    const list =
+      records ??
+      (typeof this.runtime.listPendingInterrupts === "function"
+        ? [
+            ...this.runtime.__getInterruptStore().list(),
+            ...this.runtime.listPendingInterrupts().filter((r) => r.runtime === "claude"),
+          ]
+        : this.runtime.__getInterruptStore().list());
     const interrupts: PendingInterruptSummary[] = list
       .filter((r) => r.expiresAt > now)
       .map((r) => ({
@@ -410,28 +418,70 @@ export class DaemonCore {
     console.log(`[Daemon] PTY output bus ready (type=${typeof bus.subscribe})`);
   }
 
-  // 启动预检：本机 claude CLI 是否可用。缺失/未登录不阻断启动（daemon 仍连服务器），
-  // 但打印清晰指引，避免用户在 agent 被 @ 时才遇到静默失败。
+  // 启动预检：本机 claude CLI 是否可用 + P0-4 本地登录态/secret store 检查。
+  // 缺失/未登录不阻断启动（daemon 仍连服务器），但打印清晰指引，避免用户在 agent 被 @ 时才遇到静默失败。
   private checkClaude(): void {
     const { available, version } = probeClaude();
-    if (available) {
-      console.log(`[Daemon] ✅ 已检测到本机 Claude CLI（${version}），Agent 可正常运行`);
+    if (!available) {
+      console.warn(
+        [
+          "",
+          "──────────────────────────────────────────────",
+          "[Daemon] ⚠️  未检测到本机 Claude CLI",
+          "  daemon 会照常连上服务器，但 Agent 被 @ 时无法响应。",
+          "  请先安装并登录 Claude Code：",
+          "    1. 安装： npm install -g @anthropic-ai/claude-code",
+          "    2. 登录： claude  （首次运行按提示完成登录）",
+          "    3. 验证： claude --version",
+          "  完成后重启本 daemon 即可。",
+          "──────────────────────────────────────────────",
+          "",
+        ].join("\n"),
+      );
       return;
     }
-    console.warn(
-      [
-        "",
-        "──────────────────────────────────────────────",
-        "[Daemon] ⚠️  未检测到本机 Claude CLI",
-        "  daemon 会照常连上服务器，但 Agent 被 @ 时无法响应。",
-        "  请先安装并登录 Claude Code：",
-        "    1. 安装： npm install -g @anthropic-ai/claude-code",
-        "    2. 登录： claude  （首次运行按提示完成登录）",
-        "    3. 验证： claude --version",
-        "  完成后重启本 daemon 即可。",
-        "──────────────────────────────────────────────",
-        "",
-      ].join("\n"),
+
+    const secretSummary = inspectClaudeSecretStore();
+    const auth = probeClaudeAuth();
+    const secretHint = secretSummary.configured
+      ? `；本机 secret store 已配置桶 ${secretSummary.buckets.join(", ")}（键：${secretSummary.authKeys.join(", ")}）`
+      : "";
+
+    if (auth.checked && auth.loggedIn) {
+      console.log(
+        `[Daemon] ✅ 已检测到本机 Claude CLI（${version}），本地鉴权就绪` +
+          `（method=${auth.authMethod ?? "unknown"}, provider=${auth.apiProvider ?? "unknown"}${secretHint}；` +
+          `注：仅校验本地配置，不探测远端 API 有效性）`,
+      );
+      return;
+    }
+
+    if (secretSummary.configured) {
+      console.log(`[Daemon] ✅ 已检测到本机 Claude CLI（${version}）${secretHint}（共享默认态未登录，将按桶注入凭据）`);
+      return;
+    }
+
+    if (auth.checked && !auth.loggedIn) {
+      console.warn(
+        [
+          "",
+          "──────────────────────────────────────────────",
+          `[Daemon] ⚠️  已检测到本机 Claude CLI（${version}），但未检测到有效登录态`,
+          "  daemon 会照常连上服务器，但 Claude Agent 被 @ 时将因未鉴权失败。",
+          "  任选其一完成鉴权：",
+          "    方式 1（本机 OAuth 登录）： claude auth login",
+          "    方式 2（本机 secret store，不经 env 透传）：",
+          "      slock runtime secret set claude ANTHROPIC_API_KEY --value <key>",
+          "      （单 agent 独立凭据可用桶名 claude:<agentName>）",
+          "──────────────────────────────────────────────",
+          "",
+        ].join("\n"),
+      );
+      return;
+    }
+
+    console.log(
+      `[Daemon] ✅ 已检测到本机 Claude CLI（${version}），本地鉴权探测跳过（${auth.error ?? "unsupported"}）`,
     );
   }
 
