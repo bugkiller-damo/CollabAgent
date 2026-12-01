@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { ClaudePermissionMode } from "@collabagent/shared";
 import { applyAgentEnv, resolveClaudeEnvOptions } from "../agent-env-whitelist.js";
@@ -251,6 +252,8 @@ export class PersistentClaude {
       );
     }
     const args = [
+      // P2-10：显式传 `-p` 对齐 CLI help 文档形态（2.1.325/2.1.333 实测与多回合 stream-json 完全兼容）
+      "-p",
       "--input-format",
       "stream-json",
       "--output-format",
@@ -263,10 +266,11 @@ export class PersistentClaude {
     if (this.opts.mcpConfigFile) args.push(`--mcp-config=${this.opts.mcpConfigFile}`);
     for (const d of this.opts.addDirs ?? []) args.push(`--add-dir=${d}`);
     if (this.opts.effort) args.push("--effort", this.opts.effort);
-    // P1-8：观察级开关——按需透出子代理文本/思考流与用户 hook 生命周期事件（2.1.333 --help 实证）
+    // P1-8 / P2-10：观察级与协议回执开关（2.1.333 实测验证）
     const obsCfg = loadDaemonEnv();
     if (obsCfg.forwardSubagentText) args.push("--forward-subagent-text");
     if (obsCfg.includeHookEvents) args.push("--include-hook-events");
+    if (obsCfg.replayUserMessages) args.push("--replay-user-messages");
     // A1.1 / P1-6：放宽接受 `sonnet[1m]` 等别名与 Bedrock/Vertex 模型 ID，仍防注入/坏值。
     const configuredModel = this.opts.model;
     let appliedModel: string | undefined;
@@ -292,10 +296,12 @@ export class PersistentClaude {
     this.spawnSawEvent = false;
     this.spawnResumeLogged = false;
     const resumeId = this.sessionId;
-    if (resumeId && loadDaemonEnv().sessionResume) {
+    let usingResume = false;
+    if (resumeId && obsCfg.sessionResume) {
       if (isValidSessionId(resumeId)) {
         args.push("--resume", resumeId);
         this.spawnResumeId = resumeId;
+        usingResume = true;
         console.log(`${this.tag()} spawning with --resume ${resumeId.slice(0, 8)}`);
       } else {
         console.warn(`${this.tag()} ignoring invalid resume session id: ${resumeId}`);
@@ -306,6 +312,10 @@ export class PersistentClaude {
           /* 上层清理是旁路 */
         }
       }
+    }
+    if (!usingResume) {
+      // P2-10：全新会话由 daemon 确定性指派 `--session-id <uuid>`（2.1.333 实测 init 原样回显）
+      args.push("--session-id", randomUUID());
     }
     if (this.opts.systemPromptFile && existsSync(this.opts.systemPromptFile)) {
       args.push("--append-system-prompt-file", this.opts.systemPromptFile);

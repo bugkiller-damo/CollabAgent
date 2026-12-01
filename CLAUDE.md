@@ -16,9 +16,12 @@ messages between them.
 核心架构事实：
 
 - **headless 为默认**（2026-08-18 起）：`drivers/persistent-claude.ts` 常驻进程 +
-  `--input-format/--output-format stream-json`，`result` 事件 = 精确回合边界，
+  `-p --input-format/--output-format stream-json`（P2-10：显式 `-p`、全新会话确定性 `--session-id <uuid>`、
+  可选 `SLOCK_REPLAY_USER_MESSAGES=1` `--replay-user-messages`、Windows `.exe` 优先），`result` 事件 = 精确回合边界，
   回合级 Promise + 沉默超时（300s，P1-7 工具开洞期间自动放宽至 `SLOCK_PERSISTENT_TOOL_MS` 默认 30min；
   `SLOCK_STARTUP_TIMEOUT_MS` 默认 15s；活跃后台任务跳过空闲回收）。`SLOCK_ONESHOT_CLAUDE=1` 退到 one-shot。
+  P1-9（2026-12-01）：`claude-slash-commands.ts` 支持 DM/频道 `@agent /compact` `/clear` 及白名单命令
+  （`SLOCK_CLAUDE_SLASH_COMMANDS` 默认 `compact,clear`；`/clear` 同步 `agentSessionStore.forget`）。
   P1-6（2026-12-01）：`--model` 支持 `sonnet[1m]` 等别名与 Bedrock/Vertex 模型 ID，支持 `SLOCK_AGENT_FALLBACK_MODEL`（`--fallback-model`）。
   P1-5（2026-12-01）：支持多模态 `content` 块数组——`claude-attachments.ts` 将 jpeg/png/gif/webp
   图片附件（≤3.75 MB、单回合 ≤5 张）转 base64 `image` block 随 stdin 直传，非图片/超限/one-shot

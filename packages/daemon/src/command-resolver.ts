@@ -9,7 +9,8 @@ import { resolveCommandOnPath } from "./drivers/probe.js";
  * POSIX:   PATH 用 `:` 分隔，无后缀
  */
 
-const WINDOWS_EXTS = [".cmd", ".bat", ".exe", ".com"];
+// P2-10：Windows 上优先解析原生 .exe/.com，其次才回退 .cmd/.bat 包装器，尽量避免经 shell:true 启动
+const WINDOWS_EXTS = [".exe", ".com", ".cmd", ".bat"];
 
 const WINDOWS_KNOWN_PATHS: Record<string, string[]> = {
   claude: ["C:/Program Files/Claude Code/claude.cmd", "C:/Program Files (x86)/Claude Code/claude.cmd"],

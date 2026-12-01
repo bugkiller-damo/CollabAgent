@@ -29,9 +29,10 @@ export function resolveCommandOnPath(command: string): string | null {
     if (lines.length > 0) {
       // npm 全局安装会同时落 `claude`（POSIX sh 壳）与 `claude.cmd`；where 按目录序
       // 返回，裸名排在 .cmd 前——直接取 lines[0] 会把 sh 脚本当可执行文件，Windows 上
-      // spawn 直接失败。优先可执行扩展名，找不到再退回首行。
-      const executable = lines.find((l) => /\.(cmd|bat|exe|com)$/i.test(l));
-      return (executable ?? lines[0]).replace(/\\/g, "/");
+      // spawn 直接失败。P2-10：优先原生 .exe/.com，再回退 .cmd/.bat，尽量避免 shell:true。
+      const nativeExe = lines.find((l) => /\.(exe|com)$/i.test(l));
+      const wrapper = lines.find((l) => /\.(cmd|bat)$/i.test(l));
+      return (nativeExe ?? wrapper ?? lines[0]).replace(/\\/g, "/");
     }
   } catch {
     /* not on PATH */

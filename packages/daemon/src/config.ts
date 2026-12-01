@@ -83,6 +83,8 @@ export const DAEMON_ENV_DEFAULTS = {
   agentEnvExtra: [] as string[],
   forwardSubagentText: false,
   includeHookEvents: false,
+  replayUserMessages: false,
+  claudeSlashCommands: ["compact", "clear"] as string[],
   experimentalBridgeRuntimes: false,
   runtimeManifestPath: null as string | null,
 } as const;
@@ -179,6 +181,10 @@ export type DaemonEnv = {
   forwardSubagentText: boolean;
   /** P1-8：`SLOCK_INCLUDE_HOOK_EVENTS=1` 传 `--include-hook-events`，让用户 hook 生命周期事件进入观察帧 */
   includeHookEvents: boolean;
+  /** P2-10：`SLOCK_REPLAY_USER_MESSAGES=1` 传 `--replay-user-messages`，让 CLI 在 stdout 回显已投递的 user 帧作回执 */
+  replayUserMessages: boolean;
+  /** P1-9：`SLOCK_CLAUDE_SLASH_COMMANDS` 允许经 Slock 透传给 Claude 的 slash 命令白名单（默认 compact,clear；设 none 关闭） */
+  claudeSlashCommands: string[];
   /** `SLOCK_EXPERIMENTAL_BRIDGE_RUNTIMES=1`：上报本机 bridge entrypoint probe */
   experimentalBridgeRuntimes: boolean;
   /** `SLOCK_RUNTIME_MANIFEST`：覆盖 `<slockDir()>/runtimes.json` */
@@ -286,6 +292,21 @@ export const loadDaemonEnv = (env: NodeJS.ProcessEnv = process.env): DaemonEnv =
     agentEnvExtra: parseEnvNameList(env.SLOCK_ENV_EXTRA),
     forwardSubagentText: env.SLOCK_FORWARD_SUBAGENT_TEXT === "1",
     includeHookEvents: env.SLOCK_INCLUDE_HOOK_EVENTS === "1",
+    replayUserMessages: env.SLOCK_REPLAY_USER_MESSAGES === "1",
+    claudeSlashCommands: (() => {
+      const raw = env.SLOCK_CLAUDE_SLASH_COMMANDS;
+      if (raw === undefined) return [...DAEMON_ENV_DEFAULTS.claudeSlashCommands];
+      const trimmed = raw.trim().toLowerCase();
+      if (!trimmed || trimmed === "none" || trimmed === "0") return [];
+      return [
+        ...new Set(
+          trimmed
+            .split(/[\s,]+/)
+            .map((v) => v.replace(/^\//, "").trim())
+            .filter((v) => /^[a-z][a-z0-9_-]{0,31}$/.test(v)),
+        ),
+      ];
+    })(),
     experimentalBridgeRuntimes: env.SLOCK_EXPERIMENTAL_BRIDGE_RUNTIMES === "1",
     runtimeManifestPath: env.SLOCK_RUNTIME_MANIFEST?.trim() || null,
   };

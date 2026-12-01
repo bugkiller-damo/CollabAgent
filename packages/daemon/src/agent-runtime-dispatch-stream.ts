@@ -107,6 +107,7 @@ export const armTurnGuard = (opts: {
   const isNudge =
     kind === "nudge" ||
     kind === "triage" ||
+    kind === "slash" ||
     userMsg.startsWith(REPLY_GUARD_PREFIX) ||
     userMsg.startsWith("【频道分诊】") ||
     userMsg.startsWith("【定时巡检】") ||

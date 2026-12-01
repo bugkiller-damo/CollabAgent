@@ -975,4 +975,37 @@ describe("P0-2：control 协议（can_use_tool / AskUserQuestion / interrupt / �
     expect(d.hasActiveBackgroundTasks(Date.now() + 2000)).toBe(false);
     d.stop();
   });
+
+  it("P2-10：显式传 -p；全新会话传确定性 --session-id <uuid>；SLOCK_REPLAY_USER_MESSAGES=1 传 --replay-user-messages", async () => {
+    const prevReplay = process.env.SLOCK_REPLAY_USER_MESSAGES;
+    try {
+      delete process.env.SLOCK_REPLAY_USER_MESSAGES;
+      const d1 = makeDriver();
+      const p1 = d1.sendTurn("fresh");
+      await flush(15);
+      const argv1 = spawnArgvText(0);
+      expect(argv1).toMatch(/(?:^|\s)-p\s/);
+      expect(argv1).toMatch(/--session-id [0-9a-f-]{36}/i);
+      expect(argv1).not.toContain("--resume");
+      expect(argv1).not.toContain("--replay-user-messages");
+      emitLine(lastProc(), { type: "result", subtype: "success" });
+      await p1;
+      d1.stop();
+
+      process.env.SLOCK_REPLAY_USER_MESSAGES = "1";
+      const d2 = makeDriver({ resumeSessionId: "11111111-1111-4111-8111-111111111111" });
+      const p2 = d2.sendTurn("resumed");
+      await flush(15);
+      const argv2 = spawnArgvText(1);
+      expect(argv2).toContain("--resume 11111111-1111-4111-8111-111111111111");
+      expect(argv2).not.toContain("--session-id");
+      expect(argv2).toContain("--replay-user-messages");
+      emitLine(lastProc(), { type: "result", subtype: "success" });
+      await p2;
+      d2.stop();
+    } finally {
+      if (prevReplay === undefined) delete process.env.SLOCK_REPLAY_USER_MESSAGES;
+      else process.env.SLOCK_REPLAY_USER_MESSAGES = prevReplay;
+    }
+  });
 });

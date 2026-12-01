@@ -293,13 +293,17 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
     // 首频道语境会漂，角色事实必须随回合走）。DM 无频道成员关系，跳过查询；
     // 查询失败（null）退回通用文案，不阻塞派发。
     const fetchCtx = opts.fetchDispatchContext ?? fetchDispatchContext;
-    const dispatchContext = channelName.startsWith("dm:")
-      ? null
-      : await fetchCtx(opts.serverUrl, opts.apiKey, agentId, channelName);
+    // P1-9：slash 命令（/compact 等）必须原样裸命令行送达 CLI，不追加角色语境行
+    const isSlash = opts.kind === "slash";
+    const dispatchContext =
+      isSlash || channelName.startsWith("dm:")
+        ? null
+        : await fetchCtx(opts.serverUrl, opts.apiKey, agentId, channelName);
     assertLive();
     // A1.3：回合级角色事实（当前频道）。发进 stream-json 的消息用它而非原始
     // userMsg；armTurnGuard 仍看原始文本（isNudge 探测不受影响）。
-    let turnMsg = dispatchContext ? `${userMsg}\n\n${buildRoleContextLine(channelName, dispatchContext)}` : userMsg;
+    let turnMsg =
+      !isSlash && dispatchContext ? `${userMsg}\n\n${buildRoleContextLine(channelName, dispatchContext)}` : userMsg;
     // P1-5：Claude headless 附件多模态解析——图片（persistent 模式）转 base64 image block
     // 随 stdin content 数组直传；非图片/超限/one-shot 图片落盘 <workspace>/inbox/ 并附本地路径。
     // bridge runtime 通过 SARP turn.start.message.attachments 自行消费，此处不介入。

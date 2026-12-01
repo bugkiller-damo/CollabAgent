@@ -225,5 +225,16 @@ describe("P0-3：effort 五值解析", () => {
     expect(loadDaemonEnv({ SLOCK_PERSISTENT_TOOL_MS: "90000" }).persistentToolMs).toBe(90_000);
     expect(loadDaemonEnv({}).startupTimeoutMs).toBe(15_000);
     expect(loadDaemonEnv({ SLOCK_STARTUP_TIMEOUT_MS: "30000" }).startupTimeoutMs).toBe(30_000);
+
+    // P1-9 / P2-10
+    expect(loadDaemonEnv({}).replayUserMessages).toBe(false);
+    expect(loadDaemonEnv({ SLOCK_REPLAY_USER_MESSAGES: "1" }).replayUserMessages).toBe(true);
+    expect(loadDaemonEnv({}).claudeSlashCommands).toEqual(["compact", "clear"]);
+    expect(loadDaemonEnv({ SLOCK_CLAUDE_SLASH_COMMANDS: "/compact, review,clear" }).claudeSlashCommands).toEqual([
+      "compact",
+      "review",
+      "clear",
+    ]);
+    expect(loadDaemonEnv({ SLOCK_CLAUDE_SLASH_COMMANDS: "none" }).claudeSlashCommands).toEqual([]);
   });
 });

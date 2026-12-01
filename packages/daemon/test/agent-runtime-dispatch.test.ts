@@ -1766,4 +1766,44 @@ describe("agent-runtime-dispatch (headless)", () => {
       }
     });
   });
+
+  describe("P1-9：Claude slash 命令（/compact 与 /clear）", () => {
+    it("@agent /compact 裸命令行送入 PersistentClaude（无 reminder/包装），完成后发确认回复", async () => {
+      harness = makeHarness();
+      await harness.dispatch.runAgent(AGENT, "general", "#general", "bob", `@${AGENT} /compact 只保留接口约定`);
+      const inst = FakePersistentClaude.instances[0]!;
+      expect(inst.sent).toEqual(["/compact 只保留接口约定"]);
+      expect(harness.onReplyMissing).toHaveBeenCalledWith(AGENT, "#general", "🗜️ 上下文压缩完成（/compact）。");
+    });
+
+    it("DM /clear 停掉温进程并调用 agentSessionStore.forget，不触发 LLM 调用", async () => {
+      const forget = vi.fn();
+      harness = makeHarness({
+        agentSessionStore: {
+          lookup: () => ({ sessionId: "11111111-1111-4111-8111-111111111111", updatedAt: 1 }),
+          remember: vi.fn(),
+          forget,
+        },
+      });
+      // 先热启动一个温进程
+      await harness.dispatch.dispatchToAgent(AGENT, "general", "warm");
+      const inst = FakePersistentClaude.instances[0]!;
+      emitTurnWithSend(inst);
+      await flush();
+
+      await harness.dispatch.runAgentDm(AGENT, "dm:@bob", "bob", "/clear");
+      expect(inst.stopped).toBe(true);
+      expect(forget).toHaveBeenCalledWith(AGENT);
+      expect(inst.sent).toHaveLength(1); // 只有热启动那一条，/clear 不烧 LLM 回合
+      expect(harness.onReplyMissing).toHaveBeenCalledWith(
+        AGENT,
+        "dm:@bob",
+        "🧹 已清空当前会话上下文（/clear），下一条消息将开启全新会话。",
+      );
+
+      // 下一条普通消息应冷启动全新会话（不复用已停止的旧进程）
+      await harness.dispatch.dispatchToAgent(AGENT, "general", "after clear");
+      expect(FakePersistentClaude.instances).toHaveLength(2);
+    });
+  });
 });

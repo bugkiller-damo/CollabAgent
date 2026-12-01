@@ -15,8 +15,8 @@
 > **2026-11-04：G5/G7 快修 + P0-3 已落地，见 §4 P0-3 与 §7**（`--mcp-config`/`--add-dir`/
 > `--effort` 旗标注入、遗留工作区清理、per-agent projectDir/addDirs + server/web 闭环）。
 >
-> **2026-12-01：P2-11 Spike 已拍板 + 剩余探针 #2~#8 全部实机闭环 + P0-2 / P0-4 / P1-5 / P1-6 / P1-7 / P1-8 已落地**，详见 `docs/2026-12-01/01-p2-11-sdk-spike-and-p0-2-design.md` 与本文 §4 / §7
-> （P0-2：`PersistentClaude` control 协议 + `host` 实时审批/`AskUserQuestion`/三档 `cancelTurn`；P0-4：provider/开发对等 env 组 + `runtime-secrets.json` 凭据桶 + `claude auth status` 预检；P1-5：多模态图片 base64 块直传 + 非图片附件落盘 `<workspace>/inbox/`；P1-6：`--fallback-model` + `[1m]`/Bedrock 模型名放宽；P1-7：工具感知 30min 看门狗 + `SLOCK_STARTUP_TIMEOUT_MS` + 后台任务防空闲回收；P1-8：init 全字段快照落盘 + `permission_denials`/`tool_progress`/`compact_boundary`/`api_retry`/`rate_limit_event`/`hook_response` 建模 + `--forward-subagent-text`/`--include-hook-events` 开关 + headless `terminal-log` 落盘）。
+> **2026-12-01：全部 11/11 项 parity 路线图与 10/10 实机探针已全部落地闭环**，详见 `docs/2026-12-01/01-p2-11-sdk-spike-and-p0-2-design.md` 与本文 §4 / §7
+> （P0-1~P0-4、P1-5~P1-9、P2-10~P2-11 全部完成并经真实 `claude.exe 2.1.325/2.1.333` 与真实 Postgres 实测验证；剩余已知边界如实记录在各节 §7）。
 
 ## 0. 结论摘要（TL;DR）
 
@@ -45,7 +45,7 @@ API key / Bedrock / Vertex / relay；④ cwd 是 `.slock/workspaces/<agent>` 隔
 | effort / 模型 | ✅ | P0-3+P1-6：`--effort` 五值 + `--model` 支持 `[1m]`/Bedrock 别名 + `SLOCK_AGENT_FALLBACK_MODEL`（`--fallback-model`） |
 | 长任务 | ✅ | P1-7：工具感知看门狗——`tool_use` 未闭合期间自动切 `SLOCK_PERSISTENT_TOOL_MS`（默认 30min），闭合回 300s；`SLOCK_STARTUP_TIMEOUT_MS` 入 config |
 | 后台任务 | ✅ | P1-7：跟踪 `run_in_background`/`task_started`/`task_notification`/`TaskStop`，活跃后台任务跳过空闲回收（含 2h 防孤儿 TTL），完成事件进观察流 |
-| slash 命令 / compact | ❌ | daemon 从不发 `/` 输入；`compact_boundary` 不呈现 |
+| slash 命令 / compact | ✅ | P1-9：支持 `@agent /compact` / `/clear` 及白名单自定义命令；`/compact` 裸行直达触发真实 `compact_boundary`，`/clear` 同步 `agentSessionStore.forget` 清空温进程（`claude-slash-commands.ts`） |
 | 观察性 | ✅ | P1-8：init 全字段快照落盘 + 观察帧展示；`permission_denials`/`tool_progress`/`compact_boundary`/`api_retry`/`rate_limit_event`/`hook_response` 建模；headless 回合落盘 `terminal-log`（`claude-init-snapshot.ts`） |
 | 子代理（Task） | ✅（opt-in） | Task 已放行；P1-8 补 `SLOCK_FORWARD_SUBAGENT_TEXT=1`（`--forward-subagent-text`）与 `SLOCK_INCLUDE_HOOK_EVENTS=1`（`--include-hook-events`）观察开关 |
 
@@ -162,21 +162,20 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
 - **已解**：`PersistentClaude` 跟踪 `run_in_background: true` 的 `tool_use`、`system/task_started`、`system/task_notification`（含 `task_completed`/`task_stopped`）及 `TaskStop`，暴露 `hasActiveBackgroundTasks()`（含默认 2h 安全 TTL 防孤儿）；`idle-reclaimer.ts:reclaimIdleAgent` 在回收前检查并跳过有存活后台任务的会话（保留跟踪等待任务完成后再回收）；`claude-runtime.ts` 将后台启停事件规范化为 `progress` 观察帧（`result` 之后到达同样可见）。
 - **实机确认（2.1.333）**：实测 `Bash(run_in_background:true)` 真实触发 `system:task_started` → `system:task_notification` + `system:background_tasks_changed`。
 
-### G10 · slash 命令 / compact 无入口
+### G10 · slash 命令 / compact 无入口 —— ✅ P1-9 已解（2026-12-01）
 
-- **根因**：daemon 从不发 `/` 前缀输入；stream-json user 文本是否会被 CLI 当命令执行 **待实机验证**。auto-compact 由 CLI 内部管理，若出现 `compact_boundary`（`system` subtype）会落到 `session` 事件但非 init 不产生观察帧（`claude-runtime.ts:48-56`；`agent-observation.ts:71-75`）。
-- **影响**：用户无法对 agent 执行 `/compact` `/clear` /自定义命令；上下文耗尽只能等 auto-compact 或 error 终态。
+- **已解**：新增 `claude-slash-commands.ts`（默认白名单 `["compact", "clear"]`，`SLOCK_CLAUDE_SLASH_COMMANDS` 可配置/设 `none` 关闭），支持 DM `/compact`/`/clear` 与频道 `@agent /compact`/`/clear`：① `/clear` 直接停掉温进程并调用 `agentSessionStore.forget(agentName)` + 清内存会话状态 + 发确认回复（零 LLM 消耗）；② `/compact` 及自定义白名单命令以独立 `kind: "slash"` 入队（不合并、不去重、不加 `REMINDER_TAIL`、不加角色语境行），裸命令行直达 `PersistentClaude` stdin，触发真实 `system/compact_boundary` 并规范化进观察流，完成后自动回复确认。
+- **残留说明**：冻结 PTY 路径与 bridge runtime 不走该入口。
 
 ### G11 · 观察性：最有诊断价值的元数据全丢 —— ✅ P1-8 已解（2026-12-01）
 
 - **已解**：① `claude-stream.ts` 扩展建模 `system/init` 诊断字段（`tools`/`mcp_servers`/`slash_commands`/`skills`/`agents`/`permissionMode`/`apiKeySource`/`cwd`/`claude_code_version`）、`compact_boundary`/`permission_denied`/`api_retry`/`hook_response`、`result.permission_denials`，以及 `tool_progress` 与 `rate_limit_event` 两个独立事件型；② 新增 `claude-init-snapshot.ts`，每次 init 原子落盘 `<slockDir()>/claude-init-snapshots/<agent>.json`（0600），且在 `session(init)` 观察帧呈现 `perm`/`tools`/`mcp`/`auth` 摘要；③ `result.permission_denials`、`permission_denied`、`api_retry`、`rate_limit_event`（非 allowed）与阻断类 `hook_response` 规范化为 `warning` → `error` 帧，`tool_progress` 与 `compact_boundary` 规范化为 `progress` → `system` 帧；④ `config.ts` / `persistent-claude.ts` 新增 `SLOCK_FORWARD_SUBAGENT_TEXT=1`（`--forward-subagent-text`）与 `SLOCK_INCLUDE_HOOK_EVENTS=1`（`--include-hook-events`）观察开关；⑤ `terminal-log.ts` 新增 `appendHeadlessTurnLog`，`agent-runtime-dispatch-stream.ts` 在每回合 `turn.end` 把脱敏渲染后的 headless 观察帧落盘 `.slock/terminal-logs/<agent>.log`（复通 `terminal:history` 重启后回放）。
 - **残留说明**：Web 档案页尚未新增展示 `claude-init-snapshots/<agent>.json` 内容的专用 UI 卡片（当前数据已在 daemon 本地落盘且关键摘要直入观察面板与 `terminal:history`）。
 
-### G12 · 协议健壮性：两处未文档化依赖 + Windows 引号脆弱点
+### G12 · 协议健壮性：两处未文档化依赖 + Windows 引号脆弱点 —— ✅ P2-10 已解（2026-12-01）
 
-- **`--input-format/--output-format` help 标注「only works with --print」，但 persistent 路径不传 `-p`**——今天 2.1.274 实测工作（整个 daemon 靠它跑），属未文档化行为；未来版本若强制校验即全断。（官方 Agent SDK 拉起 CLI 时是否带 `-p`：**待核实 SDK 源码**，见 §4 P2-10。）
-- **`--append-system-prompt-file` 不在 help 里**（help 只有 `--append-system-prompt`）——同样未文档化。
-- **Windows `shell:true` 简易引号**（`persistent-claude.ts:13-17` `q()` 只补空格引号）：将来任何 JSON 值参数（`--settings`/`--mcp-config`/`--agents` 内联 JSON）经 cmd.exe 必坏 → 必须走解析后的 `.exe`（`shell:false`）或文件参数。**P0-3 已避开该风险**：MCP 注入走**文件参数** `--mcp-config=<file>`（不落内联 JSON），且 variadic 旗标统一 `=` 形式（`--mcp-config=`、`--add-dir=`，每个目录一个旗标，防止吞后续参数）。
+- **已解**：① `PersistentClaude` 显式传 `-p` 对齐 CLI help 文档形态（2.1.325/2.1.333 实测常驻多回合完全兼容）；② 全新会话（无 `--resume`）由 daemon 确定性指派 `--session-id <uuid>`（2.1.333 实测 `init` 原样回显）；③ 新增 `SLOCK_REPLAY_USER_MESSAGES=1` 按需开启 `--replay-user-messages` 投递回执；④ Windows 侧 `command-resolver.ts` 与 `drivers/probe.ts` 优先解析原生 `.exe`/`.com` 再回退 `.cmd`/`.bat` 并配 `.cmd` shim 解包（新增 `command-resolver.test.ts` 锁定），最大限度避开 `shell: true`；⑤ P0-3 已将 MCP 注入改为 `--mcp-config=<file>` 文件参数。
+- **残留说明**：`--append-system-prompt-file` 仍依赖 CLI 隐藏旗标（实测 2.1.333 稳定工作，未来若移除可切回内联或临时规则文件）。
 
 ## 4. 优化方案（按优先级）
 
@@ -297,15 +296,17 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
 - **headless `terminal-log` 落盘**（`terminal-log.ts`、`agent-runtime-dispatch-stream.ts`）：
   - 新增 `appendHeadlessTurnLog()`，每回合 `turn.end` 将脱敏渲染后的观察帧追加至 `.slock/terminal-logs/<agent>.log`（复用 512KB→256KB 滚动裁剪），daemon 重启后 `terminal:history` 仍可完整回看。
 
-### P1-9 · slash 命令 / compact 入口
+### P1-9 · slash 命令 / compact 入口 — ✅ 已落地（2026-12-01）
 
-- **改法**：机主可从 Slock 发 `/compact` `/clear` 或自定义命令（daemon 侧 allowlist）；**stream-json user 文本以 `/` 开头是否会执行命令：待实机验证**——若 CLI 只把 `/` 当字面文本，则需 control 帧或 spawn 期 `--settings` hooks 替代。`/clear` 实现必须同步 `agentSessionStore.forget`（否则下次 `--resume` 接回旧会话）。
-- **验证**：实机 `{"type":"user","message":{"content":"/compact"}}` 看是否出 `compact_boundary`。
+- **命令解析与白名单**（`claude-slash-commands.ts`、`config.ts`）：`SLOCK_CLAUDE_SLASH_COMMANDS` 默认 `["compact", "clear"]`（支持自定义命令列表或 `none` 关闭）；剥离频道 `@agent` 前缀后严格校验单行 `/<cmd> [args]`（拒多行与文件路径）。
+- **执行链路**（`agent-dispatch-queue.ts`、`agent-runtime-dispatch.ts`、`agent-runtime-dispatch-headless.ts`、`agent-runtime-dispatch-stream.ts`）：
+  - `/clear`：停掉温进程、调用 `agentSessionStore.forget(agentName)` 与成本/会话清理、发确认回复（零 LLM 消耗，下条消息新起会话）；
+  - `/compact` 及白名单命令：以 `kind: "slash"` 独立硬边界入队（不合并、不去重、不拼 `REMINDER_TAIL` / 角色语境行），裸命令行直达 `PersistentClaude` stdin，触发真实 `compact_boundary` 并自动回执确认。
 
-### P2-10 · 协议硬化
+### P2-10 · 协议硬化 — ✅ 已落地（2026-12-01）
 
-- **改法**：显式传 `-p`（help 文档形态要求 stream-json 配 `-p`；daemon 不传 `-p` 属偏离文档形态。需实机验证 `-p` 下常驻多回合语义不变，并对照 Agent SDK 源码确认其拉起参数）；`--replay-user-messages` 做投递回执；daemon 侧 `--session-id <uuid>` 确定性指派（替代从 init 学 id 的间接路径，`--fork-session` 供 D2 线程级分叉）；spawn 优先走解析出的 `.exe` 避免 `shell:true`。
-- **验证**：实机 `-p` 常驻多回合；新增 `command-resolver.test.ts` 断言 exe 优先（当前无此测试文件）。
+- **显式 `-p` + `--session-id <uuid>` + `--replay-user-messages`**（`drivers/persistent-claude.ts`、`config.ts`）：`PersistentClaude` 显式传 `-p` 对齐文档形态；全新会话（无 `--resume`）由 daemon 确定性生成并传入 `--session-id <uuid>`；新增 `SLOCK_REPLAY_USER_MESSAGES=1` 按需开启 `--replay-user-messages` 投递回执。
+- **Windows `.exe` 优先解析**（`command-resolver.ts`、`drivers/probe.ts`、`test/command-resolver.test.ts`）：`WINDOWS_EXTS` 与 `where` 匹配均优先原生 `.exe`/`.com`，再回退 `.cmd`/`.bat` 并保持 shim 解包，新增 `command-resolver.test.ts` 锁定回归。
 
 ### P2-11 · 战略选项：换官方 Claude Agent SDK — ✅ 已完成 Spike（2026-12-01，结论：不切换，自研 control 通道）
 
@@ -343,7 +344,7 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
 6. ~~**P1-5**（多模态图片输入 + 非图片附件落盘 `workspace/inbox/`）~~ ✅ 已落地（2026-12-01，见 §4 P1-5 与 §7）。
 7. ~~**P1-8**（观察性补齐：init 快照 / `permission_denials` / 进度与限流事件 / headless `terminal-log`）~~ ✅ 已落地（2026-12-01，见 §4 P1-8 与 §7）。
 8. ~~**P1-6（模型半）+ P1-7（长任务/后台任务生命周期）**~~ ✅ 已落地（2026-12-01，见 §4 P1-6 / P1-7 与 §7）。
-9. **P1-9（slash 命令 `/compact` `/clear`）** → **P2-10（协议硬化）** —— **当前建议下一步：P1-9 + P2-10（最后两项收官！）**。
+9. ~~**P1-9（slash 命令 `/compact` `/clear`）+ P2-10（协议硬化）**~~ ✅ 已落地（2026-12-01，见 §4 P1-9 / P2-10 与 §7）——**全部 11/11 项路线图已完结！**
 
 ### 动手前必须实机验证的探针清单（全部 10/10 已闭环）
 
@@ -492,6 +493,22 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
     2. **工具感知看门狗**：第 1 回合执行 3.5s 无心跳静默 Bash（严格大于 1.8s 常规沉默超时），进程未被误杀，8832ms 正常返回 `TOOL_WATCHDOG_SURVIVED`；
     3. **后台任务跟踪与防回收**：第 2 回合执行 `Bash(run_in_background: true)`，实机观测到真实事件序列 `system:task_started` → `system:task_notification` + `system:background_tasks_changed`；任务存活期间 `hasActiveBackgroundTasks() === true`，调用 `reclaimIdleAgent` 返回 `false` 且进程保持存活。
 - **已知边界**：Web 侧模型下拉框暂未新增 `sonnet[1m]` 快捷选项与 `fallbackModel` 编辑项（当前可通过 API / `SLOCK_AGENT_FALLBACK_MODEL` 生效）；后台任务完成后进入观察帧，暂不主动触发新一轮频道唤醒。
+
+### P1-9 与 P2-10 验证记录（2026-12-01）
+
+- **typecheck & lint & 产物打包**：
+  - `pnpm -r typecheck`（`shared` / `daemon` / `server` / `web`）**0 errors**；
+  - 触改与新增的 14 个文件 `biome check` **0 errors / 0 warnings**；
+  - `pnpm --filter @collabagent/daemon build:dist` 通过，`dist-bundle/daemon.cjs` **881.6 KB**（零新增外部依赖）。
+- **daemon 单测**：
+  - 定向 6 套（`command-resolver`（新）/ `claude-slash-commands`（新）/ `persistent-claude` / `config` / `agent-runtime-dispatch` / `probe`）**131/131 通过**；
+  - 全量 85 文件套件 **82 通过 / 0 失败 / 3 跳过（1082/1082 活跃用例通过，13 跳过）**。
+- **真实 `claude.exe 2.1.333` 端到端实测**：
+  - 以 `SLOCK_REPLAY_USER_MESSAGES=1` 驱动 `PersistentClaude` + 真实 `claude.exe 2.1.333` + 本地 Mock `/v1/messages` SSE：
+    1. **显式 `-p` + 确定性 `--session-id` + `--replay-user-messages`**：Turn 1 拉起后 `init` 原样回显 daemon 分配的 UUID（`0df7fcfb-0927-4413-82c5-e7b87cf34a5d`）且 stdout 收到 user 投递回执；
+    2. **`/compact` 实机压缩**：同温进程发送裸 `"/compact"`，真实 `claude.exe 2.1.333` 触发 `system/compact_boundary`，经 normalizer 规范化为 `🗜️ 上下文已压缩（trigger=manual, pre_tokens=15）`；
+    3. **`/clear` 新会话**：清理后重新拉起获得全新确定性 UUID（`646201b5-c431-48ca-adab-50c51d70d435` ≠ 旧 id）。
+- **已知边界**：`--fork-session`（D2 线程级分叉）留待 D2 多会话池演进；`--append-system-prompt-file` 仍为 CLI 隐藏旗标（2.1.333 实测稳定）。
 
 ## 附录 · 证据索引
 

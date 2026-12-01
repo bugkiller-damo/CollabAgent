@@ -38,6 +38,7 @@ import {
   buildBridgeReminderPrompt,
   buildBridgeTriagePrompt,
 } from "./bridge-turn-prompt.js";
+import { parseClaudeSlashCommand } from "./claude-slash-commands.js";
 import { loadDaemonEnv } from "./config.js";
 import { DispatchError, errMessage } from "./errors.js";
 import type { IIdleReclaimer } from "./idle-reclaimer.js";
@@ -662,12 +663,12 @@ export const createDispatch = (deps: DispatchDeps): IDispatch => {
       if (items.length > 1) {
         console.log(`[Daemon] @${agentName} merged ${items.length} queued messages into one dispatch`);
       }
-      // WP2：REMINDER_TAIL 全是 Claude 专属约定（slock CLI/MEMORY.md/「直接打字
-      // 不会发出」）——bridge worker 批次不追加；混合批按非 bridge 处理（同桶
-      // 合并只发生在同 agent 内，bridge 标记同批一致，every 只是兜底）。
-      const tail = items.every((i) => i.bridge)
-        ? ""
-        : REMINDER_TAIL(agentName, items[0].channelName, items[0].threadId);
+      // WP2 / P1-9：REMINDER_TAIL 是普通 Claude 回合指令——bridge 与 slash 命令
+      // （/compact 等需裸命令行触达 CLI）不追加。
+      const tail =
+        items.every((i) => i.bridge) || items[0].kind === "slash"
+          ? ""
+          : REMINDER_TAIL(agentName, items[0].channelName, items[0].threadId);
       // WP7：合并本批次的原始消息与信封——text "\n\n" 拼接、attachments 顺序
       // 拼接、messageId 取最后一条、sender 取第一条；contextText 取最后一条。
       const mergedMessage = mergeQueueMessages(items);
@@ -847,6 +848,74 @@ export const createDispatch = (deps: DispatchDeps): IDispatch => {
     return { userMsg: `${built.envelope}\n\n${taskPrompt}`, contextText: built.envelope };
   };
 
+  /**
+   * P1-9：Claude headless slash 命令入口（`/compact`、`/clear` 及白名单自定义命令）。
+   * 返回 `true` 表示本条消息已按 slash 命令处理完毕（调用方直接 return）。
+   */
+  const tryHandleClaudeSlashCommand = async (
+    agentName: string,
+    channelName: string,
+    replyTarget: string,
+    senderName: string,
+    rawText: string,
+    threadId?: string,
+  ): Promise<boolean> => {
+    if (isBridgeAgent(agentName) || loadDaemonEnv().usePty) return false;
+    const parsed = parseClaudeSlashCommand(rawText, agentName, loadDaemonEnv().claudeSlashCommands);
+    if (!parsed) return false;
+
+    if (parsed.command === "clear") {
+      console.log(`[Daemon] @${agentName} executing /clear from @${senderName} in ${replyTarget}`);
+      const existing = persistentSessions.get(agentName);
+      if (existing) {
+        try {
+          existing.stop();
+        } catch {
+          /* ignore */
+        }
+        persistentSessions.delete(agentName);
+      }
+      sessionIdentities.delete(agentName);
+      credentialIssuedAt.delete(agentName);
+      agentSessions.delete(agentName);
+      try {
+        deps.runtimeRegistry.forgetAgent(agentName);
+      } catch {
+        /* ignore */
+      }
+      try {
+        deps.agentSessionStore?.forget(agentName);
+      } catch {
+        /* ignore */
+      }
+      deps.observationBus?.publish({
+        agentName,
+        seq: obsSeq(),
+        timestamp: Date.now(),
+        kind: "system",
+        turnId: null,
+        payload: { text: "🧹 会话已清空（/clear），下一条消息将开启全新会话" },
+      });
+      try {
+        deps.onReplyMissing?.(agentName, replyTarget, "🧹 已清空当前会话上下文（/clear），下一条消息将开启全新会话。");
+      } catch {
+        /* ignore */
+      }
+      return true;
+    }
+
+    console.log(`[Daemon] @${agentName} dispatching slash command ${parsed.rawLine} from @${senderName}`);
+    await dispatchToAgent(agentName, channelName, parsed.rawLine, threadId, "slash", undefined, senderName);
+    try {
+      const ack =
+        parsed.command === "compact" ? "🗜️ 上下文压缩完成（/compact）。" : `✅ 命令已执行（${parsed.rawLine}）。`;
+      deps.onReplyMissing?.(agentName, replyTarget, ack);
+    } catch {
+      /* ignore */
+    }
+    return true;
+  };
+
   const runAgent = async (
     agentName: string,
     channelName: string,
@@ -858,6 +927,18 @@ export const createDispatch = (deps: DispatchDeps): IDispatch => {
     /** WP7：deliver 透传的原始消息（text=不含附件摘要的 m.content + 结构化附件） */
     message?: SarpTurnMessage,
   ): Promise<void> => {
+    if (
+      await tryHandleClaudeSlashCommand(
+        agentName,
+        channelName,
+        replyTarget,
+        senderName,
+        message?.text ?? content,
+        threadId,
+      )
+    ) {
+      return;
+    }
     const inThread = Boolean(threadId) || replyTarget.includes(":");
     const where = inThread ? `#${channelName} 的一个线程里` : `#${channelName} 频道`;
     // WP2：bridge worker 用 neutral 模板（无 CLI 兜底/工作区约定；最终回答由
@@ -892,6 +973,9 @@ export const createDispatch = (deps: DispatchDeps): IDispatch => {
     /** WP7：deliver 透传的原始消息（同 runAgent） */
     message?: SarpTurnMessage,
   ): Promise<void> => {
+    if (await tryHandleClaudeSlashCommand(agentName, replyTarget, replyTarget, senderName, message?.text ?? content)) {
+      return;
+    }
     // WP2：bridge worker 用 neutral 模板（与 runAgent 同一判别）。
     const userMsg = isBridgeAgent(agentName)
       ? buildBridgeDmPrompt({ replyTarget, senderName, content })

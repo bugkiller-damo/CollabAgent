@@ -33,7 +33,7 @@ import type { SarpResumeDecision, SarpTurnMessage } from "./sarp-protocol.js";
  * item 传到 armTurnGuard（守卫按 kind 判 isNudge，不再只靠 prompt 前缀嗅探）。
  * "dispatch" 保留给经理派单路径。
  */
-export type DispatchKind = "message" | "reminder" | "dispatch" | "triage" | "nudge";
+export type DispatchKind = "message" | "reminder" | "dispatch" | "triage" | "nudge" | "slash";
 
 /**
  * WP10：interrupt:resolve 恢复回合的定位/载荷——入队即锁定 pending 记录身份
@@ -359,11 +359,12 @@ export const createAgentDispatchQueue = (opts: DispatchQueueOptions): AgentDispa
     // WP10：resolve 条目是硬边界——头部是 resolve 只取它一条；否则取首个
     // resolve 之前的连续普通段（resolve 之间也不互并：每条锁定的
     // interruptId/conversationId 必须原样送达）。
-    const headIsResolve = bucket.pending[0]?.resolve !== undefined;
-    const firstResolveIdx = bucket.pending.findIndex((p) => p.resolve !== undefined);
-    const take = headIsResolve ? 1 : firstResolveIdx === -1 ? bucket.pending.length : firstResolveIdx;
+    const isStandalone = (p: DispatchQueueItem): boolean => p.resolve !== undefined || p.kind === "slash";
+    const headIsStandalone = bucket.pending[0] !== undefined && isStandalone(bucket.pending[0]);
+    const firstStandaloneIdx = bucket.pending.findIndex(isStandalone);
+    const take = headIsStandalone ? 1 : firstStandaloneIdx === -1 ? bucket.pending.length : firstStandaloneIdx;
     const batch = bucket.pending.splice(0, take);
-    for (const item of batch) if (!item.resolve) bucket.inflight.add(item.content);
+    for (const item of batch) if (!isStandalone(item)) bucket.inflight.add(item.content);
     if (batch.length > 1) safe(() => opts.onMerged?.(agentName, batch));
 
     // A4/§8.13⑦：in-flight 超时只告警、继续等真实 settle——回合级 deliver
@@ -401,8 +402,8 @@ export const createAgentDispatchQueue = (opts: DispatchQueueOptions): AgentDispa
         const t = now();
         for (const item of batch) {
           // A4 去重后写：只在真实投递成功时记录 dedup 窗口
-          // WP10：resolve 条目不写 dedup 簿记（控制动作，不是可去重的消息）
-          if (!item.resolve) bucket.recentContents.set(item.content, t);
+          // WP10 / P1-9：resolve 与 slash 条目不写 dedup 簿记（控制动作，不是可去重的消息）
+          if (!item.resolve && item.kind !== "slash") bucket.recentContents.set(item.content, t);
           settleDone(item);
         }
         safe(() => opts.onDelivered?.(agentName, batch));
@@ -517,9 +518,10 @@ export const createAgentDispatchQueue = (opts: DispatchQueueOptions): AgentDispa
       // 控制动作；反向地普通消息也不与 pending resolve 的文本比内容。
       if (
         !input.resolve &&
+        kind !== "slash" &&
         (bucket.recentContents.has(input.content) ||
           bucket.inflight.has(input.content) ||
-          bucket.pending.some((p) => !p.resolve && p.content === input.content))
+          bucket.pending.some((p) => !p.resolve && p.kind !== "slash" && p.content === input.content))
       ) {
         return { status: "deduped" };
       }
