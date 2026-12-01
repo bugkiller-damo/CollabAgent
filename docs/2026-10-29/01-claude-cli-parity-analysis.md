@@ -15,8 +15,8 @@
 > **2026-11-04：G5/G7 快修 + P0-3 已落地，见 §4 P0-3 与 §7**（`--mcp-config`/`--add-dir`/
 > `--effort` 旗标注入、遗留工作区清理、per-agent projectDir/addDirs + server/web 闭环）。
 >
-> **2026-12-01：P2-11 Spike 已拍板 + 剩余探针 #2~#8 全部实机闭环 + P0-2 / P0-4 / P1-5 已落地**，详见 `docs/2026-12-01/01-p2-11-sdk-spike-and-p0-2-design.md` 与本文 §4 P0-2 / P0-4 / P1-5 / §7
-> （P0-2：在 `PersistentClaude` 上自研 control 协议、`host` 档经 `--permission-prompt-tool stdio` 打通 Slock 实时审批卡与 `AskUserQuestion`/Plan 模式、三档通用 `cancelTurn`；P0-4：新增 provider/开发对等两组非敏感可选 env 放行 + 复用本机 `runtime-secrets.json` `claude`/`claude:<agent>` 桶显式注入 Claude provider 凭据 + 启动预检升级接入 `claude auth status`；P1-5：Claude headless 多模态图片 base64 `image` content block 直传 + 非图片/超限/one-shot 附件自动下载至 `<workspace>/inbox/`）。
+> **2026-12-01：P2-11 Spike 已拍板 + 剩余探针 #2~#8 全部实机闭环 + P0-2 / P0-4 / P1-5 / P1-8 已落地**，详见 `docs/2026-12-01/01-p2-11-sdk-spike-and-p0-2-design.md` 与本文 §4 P0-2 / P0-4 / P1-5 / P1-8 / §7
+> （P0-2：`PersistentClaude` control 协议 + `host` 实时审批/`AskUserQuestion`/三档 `cancelTurn`；P0-4：provider/开发对等 env 组 + `runtime-secrets.json` 凭据桶 + `claude auth status` 预检；P1-5：多模态图片 base64 块直传 + 非图片附件落盘 `<workspace>/inbox/`；P1-8：init 全字段快照落盘 + `permission_denials`/`tool_progress`/`compact_boundary`/`api_retry`/`rate_limit_event`/`hook_response` 建模 + `--forward-subagent-text`/`--include-hook-events` 开关 + headless `terminal-log` 落盘）。
 
 ## 0. 结论摘要（TL;DR）
 
@@ -46,8 +46,8 @@ API key / Bedrock / Vertex / relay；④ cwd 是 `.slock/workspaces/<agent>` 隔
 | 长任务 | ⚠️ | 300s 沉默看门狗；官方版有 `tool_progress` 心跳续命，relay 不发（report:713） |
 | 后台任务 | ❌ | `run_in_background` 可发但无跟踪；空闲回收连后台任务一起杀 |
 | slash 命令 / compact | ❌ | daemon 从不发 `/` 输入；`compact_boundary` 不呈现 |
-| 观察性 | ⚠️ | 帧化已通；init 元数据/permission_denials/subagent/hook 事件全丢 |
-| 子代理（Task） | ⚠️ | Task 已放行可用；子代理内部流被 `--forward-subagent-text` 未启用挡住 |
+| 观察性 | ✅ | P1-8：init 全字段快照落盘 + 观察帧展示；`permission_denials`/`tool_progress`/`compact_boundary`/`api_retry`/`rate_limit_event`/`hook_response` 建模；headless 回合落盘 `terminal-log`（`claude-init-snapshot.ts`） |
+| 子代理（Task） | ✅（opt-in） | Task 已放行；P1-8 补 `SLOCK_FORWARD_SUBAGENT_TEXT=1`（`--forward-subagent-text`）与 `SLOCK_INCLUDE_HOOK_EVENTS=1`（`--include-hook-events`）观察开关 |
 
 ## 1. 现状：接入链路全景
 
@@ -167,10 +167,10 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
 - **根因**：daemon 从不发 `/` 前缀输入；stream-json user 文本是否会被 CLI 当命令执行 **待实机验证**。auto-compact 由 CLI 内部管理，若出现 `compact_boundary`（`system` subtype）会落到 `session` 事件但非 init 不产生观察帧（`claude-runtime.ts:48-56`；`agent-observation.ts:71-75`）。
 - **影响**：用户无法对 agent 执行 `/compact` `/clear` /自定义命令；上下文耗尽只能等 auto-compact 或 error 终态。
 
-### G11 · 观察性：最有诊断价值的元数据全丢
+### G11 · 观察性：最有诊断价值的元数据全丢 —— ✅ P1-8 已解（2026-12-01）
 
-- **根因**：联合只建模 4 型且字段面窄（`claude-stream.ts:12-54`）：`system` init 里的 **tools 列表 / mcp_servers（含连接状态）/ slash_commands / permissionMode / apiKeySource** 全丢（`claude-runtime.ts:48-56` 只取 subtype/session_id/model）——这恰是「parity 自检」最想要的数据（probe A 实测 init 有 **25 个顶层键**：含 `skills`/`plugins`/`agents`/`capabilities`/`memory_paths`/`apiKeySource` 等）；result 的 `permission_denials` **2.1.274 实测存在**（probe B，结构 `{tool_name, tool_use_id, tool_input}[]`，result subtype 仍 `success`）；**用户 hook 在 daemon 会话实测生效**（probe B：GateGuard hook 拦下 Write/Bash——继承 hook 是真实的、非装饰）；`system/thinking_tokens` 事件密集且重置沉默看门狗（P1-7 注意：长 thinking 不再被误杀，但「无事件=卡死」判据被稀释）；`tool_progress`/`rate_limit`/`compact_boundary` 落未知联合；`--forward-subagent-text` 未用 ⇒ Task 子代理内部不可见；`--include-hook-events` 未用 ⇒ 用户 hook（如 GateGuard）拦截不可见；headless transcript 不落 `terminal-log`（仅 PTY exit 写，`agent-runtime-exit.ts:130-134`）——回放只剩 500 帧内存 buffer（`agent-observation.ts:165,175-183`）。
-- **影响**：用户/运维看不到「工具为什么被拒、子代理在干嘛、hook 拦了什么」，parity 差距本身不可观测。
+- **已解**：① `claude-stream.ts` 扩展建模 `system/init` 诊断字段（`tools`/`mcp_servers`/`slash_commands`/`skills`/`agents`/`permissionMode`/`apiKeySource`/`cwd`/`claude_code_version`）、`compact_boundary`/`permission_denied`/`api_retry`/`hook_response`、`result.permission_denials`，以及 `tool_progress` 与 `rate_limit_event` 两个独立事件型；② 新增 `claude-init-snapshot.ts`，每次 init 原子落盘 `<slockDir()>/claude-init-snapshots/<agent>.json`（0600），且在 `session(init)` 观察帧呈现 `perm`/`tools`/`mcp`/`auth` 摘要；③ `result.permission_denials`、`permission_denied`、`api_retry`、`rate_limit_event`（非 allowed）与阻断类 `hook_response` 规范化为 `warning` → `error` 帧，`tool_progress` 与 `compact_boundary` 规范化为 `progress` → `system` 帧；④ `config.ts` / `persistent-claude.ts` 新增 `SLOCK_FORWARD_SUBAGENT_TEXT=1`（`--forward-subagent-text`）与 `SLOCK_INCLUDE_HOOK_EVENTS=1`（`--include-hook-events`）观察开关；⑤ `terminal-log.ts` 新增 `appendHeadlessTurnLog`，`agent-runtime-dispatch-stream.ts` 在每回合 `turn.end` 把脱敏渲染后的 headless 观察帧落盘 `.slock/terminal-logs/<agent>.log`（复通 `terminal:history` 重启后回放）。
+- **残留说明**：Web 档案页尚未新增展示 `claude-init-snapshots/<agent>.json` 内容的专用 UI 卡片（当前数据已在 daemon 本地落盘且关键摘要直入观察面板与 `terminal:history`）。
 
 ### G12 · 协议健壮性：两处未文档化依赖 + Windows 引号脆弱点
 
@@ -286,10 +286,16 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
 - **改法**：看门狗工具感知——`tool.start` 未配 `tool.end` 期间用 `SLOCK_PERSISTENT_TOOL_MS`（如 30min）替代 300s 沉默阈值；`SLOCK_STARTUP_TIMEOUT_MS` 入 config（修 §8.9i）；空闲回收前检查存活后台 shell（跟踪 `run_in_background` 的 tool_use / `TaskOutput`（2.1.274 实名），**其事件形态待实机验证**）有则不回收；`result` 后的已知类型事件（已有通道，见 G9 分析）映射成观察帧 + 可选频道通知。
 - **验证**：`persistent-claude.test.ts` 加「tool 开洞中不判沉默」用例；`idle-reclaimer.test.ts` 加后台存活守卫。
 
-### P1-8 · 观察性补齐（parity 自检面）
+### P1-8 · 观察性补齐（parity 自检面） — ✅ 已落地（2026-12-01）
 
-- **改法**：`claude-stream.ts` 建模 init 全字段并把 tools/mcp_servers（含连接状态）/slash_commands/permissionMode/apiKeySource 按 agent 落盘 + 档案页展示——「这个 agent 实际拿到了什么」自检；result `permission_denials` 透出为频道警告帧；建模 `tool_progress`/`rate_limit`/`compact_boundary`；`--forward-subagent-text`/`--include-hook-events` 作观察级开关；headless transcript 写 `terminal-log`（`terminal-log.ts` 复用）。
-- **验证**：`claude-runtime.test.ts`/`agent-observation.test.ts` 帧断言；`p1-13-protocol.test.ts` 收窄行为回归。
+- **流事件建模与自检快照**（`claude-stream.ts`、`claude-init-snapshot.ts`、`agent-runtime-events.ts`、`drivers/claude-runtime.ts`、`agent-observation.ts`）：
+  - `asClaudeStreamEvent` 扩收 `tool_progress` 与 `rate_limit_event`（未知类型仍返回 `null` 静默忽略，同时保持沉默看门狗在收窄前续命）；
+  - `system(subtype:"init")` 提取并原子落盘 `<slockDir()>/claude-init-snapshots/<agent>.json`（含 `tools`/`mcpServers`/`slashCommands`/`skills`/`agents`/`permissionMode`/`apiKeySource`/`version`/`cwd`），并在 `session(init)` 观察帧透出 `perm`/`tools`/`mcp`/`auth` 摘要；
+  - `result.permission_denials`、`system/permission_denied`、`system/api_retry`、非 `allowed` 的 `rate_limit_event`、阻断类 `hook_response` 规范化为 `warning` 观察帧；`tool_progress`、`system/compact_boundary` 与正常 `hook_response` 规范化为 `progress` 观察帧。
+- **观察级 CLI 开关**（`config.ts`、`drivers/persistent-claude.ts`）：
+  - `SLOCK_FORWARD_SUBAGENT_TEXT=1` → `--forward-subagent-text`、`SLOCK_INCLUDE_HOOK_EVENTS=1` → `--include-hook-events`（默认关闭，2.1.333 `--help` 与实机启动双重验证有效）。
+- **headless `terminal-log` 落盘**（`terminal-log.ts`、`agent-runtime-dispatch-stream.ts`）：
+  - 新增 `appendHeadlessTurnLog()`，每回合 `turn.end` 将脱敏渲染后的观察帧追加至 `.slock/terminal-logs/<agent>.log`（复用 512KB→256KB 滚动裁剪），daemon 重启后 `terminal:history` 仍可完整回看。
 
 ### P1-9 · slash 命令 / compact 入口
 
@@ -335,7 +341,8 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
 4. ~~**P0-2**（control 协议，parity 核心）~~ ✅ 已落地（2026-12-01，见 §4 P0-2 与 §7）。
 5. ~~**P0-4**（provider env + 本机 secret store + 登录态预检）~~ ✅ 已落地（2026-12-01，见 §4 P0-4 与 §7）。
 6. ~~**P1-5**（多模态图片输入 + 非图片附件落盘 `workspace/inbox/`）~~ ✅ 已落地（2026-12-01，见 §4 P1-5 与 §7）。
-7. **P1-8**（观察性补齐）→ P1-6（模型半）→ P1-7 → P1-9 → P2-10 —— **当前建议下一步：P1-8**。
+7. ~~**P1-8**（观察性补齐：init 快照 / `permission_denials` / 进度与限流事件 / headless `terminal-log`）~~ ✅ 已落地（2026-12-01，见 §4 P1-8 与 §7）。
+8. **P1-6（模型半：`--fallback-model` + `[1m]` 别名）** → P1-7 → P1-9 → P2-10 —— **当前建议下一步：P1-6（模型半）+ P1-7**。
 
 ### 动手前必须实机验证的探针清单（全部 10/10 已闭环）
 
@@ -451,7 +458,23 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
   - 搭建本地鉴权 `/api/attachments/*`（校验 `Authorization: Bearer`）+ 本地 Mock Anthropic `/v1/messages` SSE，驱动真实 `resolveClaudeAttachments` → `PersistentClaude` → 真实 `claude.exe 2.1.333`：
     1. **图片多模态块透传**：1×1 PNG 下载转 base64 后，Mock `/v1/messages` 实收 `{ type: "image", source: { type: "base64", media_type: "image/png", data: <逐字节一致> } }`；
     2. **非图片附件落盘与读取**：`spec.txt` 自动落盘 `<workspace>/inbox/att-txt-spec.txt` 并附本地路径到 prompt，真实 `claude.exe` 调用 `Read` 工具成功读回文件内容 `SLOCK_P15_INBOX_VERIFIED_CONTENT_42`。
-- **已知边界**：本机暂无有效上游视觉模型 Key，未在真实远程模型上肉眼验收图片内容理解（上游 `/v1/messages` 帧结构已实证原样送达）；PDF 当前走 `inbox/` + `Read` 工具读取，未做原生 `document` block。
+- **已知边界**：本机暂无有效上游视觉模型 Key，未在远程真实模型上肉眼验收图片内容理解（上游 `/v1/messages` 帧结构已实证原样送达）；PDF 当前走 `inbox/` + `Read` 工具读取，未做原生 `document` block。
+
+### P1-8 验证记录（2026-12-01）
+
+- **typecheck & lint & 产物打包**：
+  - `pnpm -r typecheck`（`shared` / `daemon` / `server` / `web`）**0 errors**；
+  - 触改与新增的 14 个文件 `biome check` **0 errors / 0 warnings**；
+  - `pnpm --filter @collabagent/daemon build:dist` 通过，`dist-bundle/daemon.cjs` **870.4 KB**（零新增外部依赖）。
+- **daemon 单测**：
+  - 定向 5 套（`p1-13-protocol` / `persistent-claude` / `claude-runtime` / `agent-observation` / `config`）**108/108 通过**；
+  - 全量 83 文件套件 **80 通过 / 0 失败 / 3 跳过（1067/1067 活跃用例通过，13 跳过）**。
+- **真实 `claude.exe 2.1.333` 端到端实测**：
+  - 先用 `claude.exe --help` 实证 `--forward-subagent-text` 与 `--include-hook-events` 存在；再以两开关开启 + `SLOCK_AGENT_ALLOWED_TOOLS=Read` 驱动真实 `claude.exe 2.1.333` + Mock `/v1/messages` SSE 触发一次被拒 `Write`：
+    1. **init 快照落盘**：`.slock/claude-init-snapshots/p18-live.json` 真实落盘，捕获 `version="2.1.333"`、`permissionMode="default"`、`apiKeySource="ANTHROPIC_API_KEY"`、27 项 `tools` 与 52 项 `slashCommands`；
+    2. **观察帧呈现**：`ObservationBus` 收到 `session ... (model=..., perm=default, tools=27, auth=ANTHROPIC_API_KEY)` 与 `工具权限被拒：Write(...)` 告警帧；
+    3. **headless `terminal-log` 落盘**：`readTerminalLogTail("p18-live")` 读回 798 字符落盘日志，完整包含 init 摘要、Write 拒绝告警与正文回复。
+- **已知边界**：Web 档案页暂未新增专用卡片展示 `claude-init-snapshots/<agent>.json` 详情（daemon 本地快照与观察流/`terminal:history` 均已就绪）。
 
 ## 附录 · 证据索引
 

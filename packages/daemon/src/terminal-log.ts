@@ -48,6 +48,31 @@ export function appendTerminalLog(agentName: string, runId: string, exitCode: nu
   }
 }
 
+/**
+ * P1-8：headless 回合 transcript 落盘——复用同一 `.slock/terminal-logs/<agent>.log`、
+ * 同套脱敏与 512KB→256KB 滚动裁剪，使 `terminal:history` 在 daemon 重启后也能回看
+ * headless 历史（此前仅冻结 PTY exit 写此文件）。
+ */
+export function appendHeadlessTurnLog(agentName: string, turnSummary: string, transcript: string): void {
+  if (!transcript.trim()) return;
+  try {
+    mkdirPrivateSync(LOG_DIR());
+    const path = logPath(agentName);
+    const header =
+      `\n\n───────────────────────────────────────────────────\n` +
+      `turn · ${new Date().toLocaleString("zh-CN")} · ${turnSummary}\n` +
+      `───────────────────────────────────────────────────\n`;
+    appendFileSync(path, header + redactSecrets(transcript) + "\n", "utf-8");
+    const size = statSync(path).size;
+    if (size > MAX_FILE_BYTES) {
+      const content = readFileSync(path, "utf-8");
+      writeFileSync(path, content.slice(-KEEP_FILE_BYTES), "utf-8");
+    }
+  } catch {
+    /* best-effort 旁路，不影响回合主链路 */
+  }
+}
+
 /** 读日志尾部（默认最多 200KB 文本），文件不存在返回空串 */
 export function readTerminalLogTail(agentName: string, maxChars = 200_000): string {
   try {

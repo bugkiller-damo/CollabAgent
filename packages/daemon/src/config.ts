@@ -69,6 +69,8 @@ export const DAEMON_ENV_DEFAULTS = {
   allowUserMcp: true,
   agentEffort: "medium" as AgentEffort,
   agentEnvExtra: [] as string[],
+  forwardSubagentText: false,
+  includeHookEvents: false,
   experimentalBridgeRuntimes: false,
   runtimeManifestPath: null as string | null,
 } as const;
@@ -155,6 +157,10 @@ export type DaemonEnv = {
    * `_KEY`/`_TOKEN`/`_SECRET` 结尾的名字会被拒（防凭据外泄）。
    */
   agentEnvExtra: string[];
+  /** P1-8：`SLOCK_FORWARD_SUBAGENT_TEXT=1` 传 `--forward-subagent-text`，让 Task 子代理文本/思考流进入观察帧 */
+  forwardSubagentText: boolean;
+  /** P1-8：`SLOCK_INCLUDE_HOOK_EVENTS=1` 传 `--include-hook-events`，让用户 hook 生命周期事件进入观察帧 */
+  includeHookEvents: boolean;
   /** `SLOCK_EXPERIMENTAL_BRIDGE_RUNTIMES=1`：上报本机 bridge entrypoint probe */
   experimentalBridgeRuntimes: boolean;
   /** `SLOCK_RUNTIME_MANIFEST`：覆盖 `<slockDir()>/runtimes.json` */
@@ -254,6 +260,8 @@ export const loadDaemonEnv = (env: NodeJS.ProcessEnv = process.env): DaemonEnv =
     allowUserMcp: env.SLOCK_AGENT_ALLOW_USER_MCP !== "0",
     agentEffort: parseAgentEffort(env.SLOCK_AGENT_EFFORT),
     agentEnvExtra: parseEnvNameList(env.SLOCK_ENV_EXTRA),
+    forwardSubagentText: env.SLOCK_FORWARD_SUBAGENT_TEXT === "1",
+    includeHookEvents: env.SLOCK_INCLUDE_HOOK_EVENTS === "1",
     experimentalBridgeRuntimes: env.SLOCK_EXPERIMENTAL_BRIDGE_RUNTIMES === "1",
     runtimeManifestPath: env.SLOCK_RUNTIME_MANIFEST?.trim() || null,
   };

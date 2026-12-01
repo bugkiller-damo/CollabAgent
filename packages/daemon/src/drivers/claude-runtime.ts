@@ -14,8 +14,9 @@
 import { createSessionCostDelta } from "../agent-cost-tracker.js";
 import type { DispatchKind } from "../agent-dispatch-queue.js";
 import type { AgentRuntimeDriver, AgentRuntimeOpenOptions, AgentRuntimeSession } from "../agent-runtime-driver.js";
-import type { AgentRuntimeEvent } from "../agent-runtime-events.js";
+import type { AgentRuntimeEvent, AgentSessionInitMetadata } from "../agent-runtime-events.js";
 import { buildClaudeUserContent } from "../claude-attachments.js";
+import { extractClaudeInitSnapshot, saveClaudeInitSnapshot } from "../claude-init-snapshot.js";
 import { claudePrint } from "../claude-print.js";
 import { type ClaudeStreamEvent, isPlainObject } from "../claude-stream.js";
 import { loadDaemonEnv } from "../config.js";
@@ -204,7 +205,84 @@ export const createClaudeEventNormalizer = (): ClaudeEventNormalizer => {
   return {
     normalize(agentName, ev, meta) {
       switch (ev?.type) {
-        case "system":
+        case "system": {
+          if (ev.subtype === "init") {
+            const snap = extractClaudeInitSnapshot(agentName, ev);
+            const hasRichInit =
+              snap.tools.length > 0 ||
+              snap.mcpServers.length > 0 ||
+              snap.slashCommands.length > 0 ||
+              snap.permissionMode !== undefined ||
+              snap.apiKeySource !== undefined ||
+              snap.version !== undefined ||
+              snap.cwd !== undefined;
+            let metadata: AgentSessionInitMetadata | undefined;
+            if (hasRichInit) {
+              saveClaudeInitSnapshot(snap);
+              const mcpConnected = snap.mcpServers.filter((s) => s.status === "connected").length;
+              metadata = {
+                ...(snap.permissionMode ? { permissionMode: snap.permissionMode } : {}),
+                ...(snap.apiKeySource ? { apiKeySource: snap.apiKeySource } : {}),
+                ...(snap.tools.length > 0 ? { toolCount: snap.tools.length } : {}),
+                ...(snap.mcpServers.length > 0 ? { mcpConnected, mcpTotal: snap.mcpServers.length } : {}),
+                ...(snap.slashCommands.length > 0 ? { slashCommandCount: snap.slashCommands.length } : {}),
+              };
+            }
+            return [
+              {
+                type: "session",
+                subtype: ev.subtype,
+                sessionRef: typeof ev.session_id === "string" ? ev.session_id : undefined,
+                model: typeof ev.model === "string" ? ev.model : undefined,
+                ...(metadata ? { metadata } : {}),
+              },
+            ];
+          }
+          if (ev.subtype === "compact_boundary") {
+            const cm = isPlainObject(ev.compact_metadata) ? ev.compact_metadata : undefined;
+            const trigger = typeof cm?.trigger === "string" ? cm.trigger : "auto";
+            const preTokens = asFiniteNumber(cm?.pre_tokens);
+            const detail = preTokens != null ? `trigger=${trigger}, pre_tokens=${preTokens}` : `trigger=${trigger}`;
+            return [{ type: "progress", message: `🗜️ 上下文已压缩（${detail}）` }];
+          }
+          if (ev.subtype === "permission_denied") {
+            const tool = typeof ev.tool_name === "string" && ev.tool_name ? ev.tool_name : "unknown";
+            const reason =
+              typeof ev.decision_reason === "string" && ev.decision_reason
+                ? ev.decision_reason
+                : typeof ev.message === "string" && ev.message
+                  ? ev.message
+                  : "not allowed";
+            return [{ type: "warning", code: "permission_denied", message: `工具权限被拒：${tool}（${reason}）` }];
+          }
+          if (ev.subtype === "api_retry") {
+            const attempt = asFiniteNumber(ev.attempt);
+            const maxRetries = asFiniteNumber(ev.max_retries);
+            const status = asFiniteNumber(ev.error_status);
+            const delayMs = asFiniteNumber(ev.retry_delay_ms);
+            const parts = [
+              attempt != null && maxRetries != null ? `第 ${attempt}/${maxRetries} 次` : null,
+              status != null ? `HTTP ${status}` : typeof ev.error === "string" && ev.error ? ev.error : null,
+              delayMs != null ? `${Math.round(delayMs)}ms 后重试` : null,
+            ].filter(Boolean);
+            return [
+              {
+                type: "warning",
+                code: "api_retry",
+                message: `上游 API 重试${parts.length ? `（${parts.join("，")}）` : ""}`,
+              },
+            ];
+          }
+          if (ev.subtype === "hook_response") {
+            const hookLabel =
+              [ev.hook_event, ev.hook_name].filter((x) => typeof x === "string" && x).join(":") || "hook";
+            const outcome = typeof ev.outcome === "string" && ev.outcome ? ev.outcome : "completed";
+            const detail = typeof ev.stderr === "string" && ev.stderr.trim() ? ` — ${ev.stderr.trim()}` : "";
+            if (outcome === "error" || outcome === "blocked") {
+              return [{ type: "warning", code: "hook_blocked", message: `Hook ${hookLabel} (${outcome})${detail}` }];
+            }
+            return [{ type: "progress", message: `🪝 Hook ${hookLabel} (${outcome})${detail}` }];
+          }
           return [
             {
               type: "session",
@@ -213,6 +291,27 @@ export const createClaudeEventNormalizer = (): ClaudeEventNormalizer => {
               model: typeof ev.model === "string" ? ev.model : undefined,
             },
           ];
+        }
+        case "tool_progress": {
+          const tool = typeof ev.tool_name === "string" && ev.tool_name ? ev.tool_name : "tool";
+          const elapsed = asFiniteNumber(ev.elapsed_time_seconds);
+          const msg = elapsed != null ? `⏳ ${tool} 执行中（已耗时 ${Math.round(elapsed)}s）` : `⏳ ${tool} 执行中`;
+          return [{ type: "progress", message: msg }];
+        }
+        case "rate_limit_event": {
+          const info = isPlainObject(ev.rate_limit_info) ? ev.rate_limit_info : undefined;
+          const status = typeof info?.status === "string" ? info.status : "";
+          if (!status || status === "allowed") return [];
+          const limitType =
+            typeof info?.rateLimitType === "string" && info.rateLimitType ? `, ${info.rateLimitType}` : "";
+          return [
+            {
+              type: "warning",
+              code: "rate_limit",
+              message: `上游限流提示（status=${status}${limitType}）`,
+            },
+          ];
+        }
         case "assistant": {
           const turnId = typeof ev.message?.id === "string" ? ev.message.id : undefined;
           const blocks = Array.isArray(ev.message?.content) ? ev.message.content : [];
@@ -251,20 +350,36 @@ export const createClaudeEventNormalizer = (): ClaudeEventNormalizer => {
           }
           return out;
         }
-        case "result":
-          return [
-            {
-              type: "turn.end",
-              status: meta?.turnCancelled ? "cancelled" : ev.subtype === "success" ? "success" : "error",
-              subtype: ev.subtype,
-              result: ev.result == null ? undefined : String(ev.result),
-              usage: {
-                costUsd: costDelta.next(agentName, asFiniteNumber(ev.total_cost_usd)),
-                durationMs: asFiniteNumber(ev.duration_ms),
-                numTurns: asFiniteNumber(ev.num_turns),
-              },
+        case "result": {
+          const out: AgentRuntimeEvent[] = [];
+          // P1-8：result.permission_denials 透出为警告帧，方便在观察面板与终端回放一眼定位权限拦截
+          if (Array.isArray(ev.permission_denials) && ev.permission_denials.length > 0) {
+            const deniedNames = [
+              ...new Set(
+                ev.permission_denials
+                  .map((d) => (isPlainObject(d) && typeof d.tool_name === "string" ? d.tool_name : "unknown"))
+                  .filter(Boolean),
+              ),
+            ];
+            out.push({
+              type: "warning",
+              code: "permission_denials",
+              message: `本回合有 ${ev.permission_denials.length} 次工具调用被权限拦截：${deniedNames.join(", ")}`,
+            });
+          }
+          out.push({
+            type: "turn.end",
+            status: meta?.turnCancelled ? "cancelled" : ev.subtype === "success" ? "success" : "error",
+            subtype: ev.subtype,
+            result: ev.result == null ? undefined : String(ev.result),
+            usage: {
+              costUsd: costDelta.next(agentName, asFiniteNumber(ev.total_cost_usd)),
+              durationMs: asFiniteNumber(ev.duration_ms),
+              numTurns: asFiniteNumber(ev.num_turns),
             },
-          ];
+          });
+          return out;
+        }
         default:
           return [];
       }

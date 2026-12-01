@@ -51,7 +51,11 @@ messages between them.
   时要把 `SLOCK_STATE_DIR` 指到项目外）。冻结 PTY 路径不认 projectDir，仍写旧文件。
 - **状态机**：`agent-runtime-state.ts` 五态（uninit/idle/starting/working/stopped）。
 - **观察**：stream-json 事件 → `agent-observation.ts` 观察帧 → WS 进 web 面板；
-  tool_call 经 C1 进审计流。
+  tool_call 经 C1 进审计流。P1-8（2026-12-01）：`claude-stream.ts` 扩收 `tool_progress` /
+  `rate_limit_event` 与 `init` 全字段/`permission_denials`/`compact_boundary`/`api_retry`/`hook_response`；
+  `claude-init-snapshot.ts` 按 agent 落盘 `.slock/claude-init-snapshots/<agent>.json`；
+  `SLOCK_FORWARD_SUBAGENT_TEXT=1` / `SLOCK_INCLUDE_HOOK_EVENTS=1` 按需开启子代理与 hook 观察旗标；
+  headless 每回合 `turn.end` 经 `terminal-log.ts:appendHeadlessTurnLog` 脱敏落盘 `.slock/terminal-logs/<agent>.log`。
 - **成本记账（D3，2026-08-20 Step 4；P0.5 2026-08-25）**：`agent-cost-tracker.ts` 按
   (agent, channel, UTC day) 累计；`result.total_cost_usd` 是会话累计，落库前做
   「本次 − 上次」差值（`createSessionCostDelta`）；`SLOCK_COST_BUDGET_USD` 超限 →

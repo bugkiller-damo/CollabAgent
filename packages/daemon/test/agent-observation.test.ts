@@ -6,7 +6,11 @@ import {
   renderFrame,
   streamEventToFrames,
 } from "../src/agent-observation.js";
+import { createStreamTurnHandler } from "../src/agent-runtime-dispatch-stream.js";
 import type { AgentRuntimeEvent } from "../src/agent-runtime-events.js";
+import { createAgentStateMachine } from "../src/agent-runtime-state.js";
+import { createIdleReclaimer } from "../src/idle-reclaimer.js";
+import { appendHeadlessTurnLog, readTerminalLogTail } from "../src/terminal-log.js";
 
 const nullUsage = { costUsd: null, durationMs: null, numTurns: null };
 
@@ -236,6 +240,56 @@ describe("agent-observation", () => {
       for (const kind of ["system", "text", "thinking", "tool_use", "tool_result", "turn_end", "error"] as const) {
         expect(renderFrame(f(kind, { text: "t", toolName: "T", summary: "s" })).length).toBeGreaterThan(0);
       }
+    });
+  });
+
+  describe("P1-8：init 元数据渲染与 headless terminal-log 落盘", () => {
+    it("session(init) 携带 metadata 时呈现 perm/tools/mcp/auth 摘要", () => {
+      const seq = createSeqAllocator();
+      const frames = streamEventToFrames(
+        "alice",
+        {
+          type: "session",
+          subtype: "init",
+          sessionRef: "s9",
+          model: "sonnet",
+          metadata: { permissionMode: "host", toolCount: 25, mcpConnected: 2, mcpTotal: 3, apiKeySource: "api_key" },
+        },
+        seq,
+      );
+      expect(frames[0]!.payload.text).toBe("session s9 (model=sonnet, perm=host, tools=25, mcp=2/3, auth=api_key)");
+    });
+
+    it("createStreamTurnHandler 在 turn.end 将 headless 观察帧落盘 terminal-log 且脱敏 token", () => {
+      const bus = createObservationBus();
+      const sm = createAgentStateMachine();
+      sm.transitionState("headless-log-agent", "idle");
+      sm.transitionState("headless-log-agent", "working");
+      const handler = createStreamTurnHandler({
+        observationBus: bus,
+        obsSeq: createSeqAllocator(),
+        turnGuards: new Map(),
+        progressTurns: new Map(),
+        stateMachine: sm,
+        idleReclaimer: createIdleReclaimer({ timeoutMs: Number.MAX_SAFE_INTEGER, onReclaim: () => {} }),
+        resolveAgentId: () => "id-1",
+        nudge: () => {},
+      });
+
+      const SECRET = "sk_agent_1234567890abcdef1234567890abcdef";
+      handler("headless-log-agent", { type: "text", text: `hello with ${SECRET}` });
+      handler("headless-log-agent", { type: "warning", code: "permission_denials", message: "Write 被拒" });
+      handler("headless-log-agent", { type: "turn.end", status: "success", usage: nullUsage });
+
+      const tail = readTerminalLogTail("headless-log-agent");
+      expect(tail).toContain("hello with sk_agent_***");
+      expect(tail).not.toContain(SECRET);
+      expect(tail).toContain("⚠️ Write 被拒");
+      expect(tail).toContain("── turn end (success)");
+
+      // appendHeadlessTurnLog 空内容不写入
+      appendHeadlessTurnLog("empty-headless-agent", "success", "   ");
+      expect(readTerminalLogTail("empty-headless-agent")).toBe("");
     });
   });
 });

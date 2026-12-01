@@ -4,11 +4,17 @@ import { errMessage } from "../src/errors.js";
 import { parseWsToDaemonMessage, readDeliverMessage } from "../src/handlers/inbound.js";
 
 describe("claude-stream asClaudeStreamEvent", () => {
-  it("recognizes the four known types", () => {
+  it("recognizes the known types (including P1-8 tool_progress / rate_limit_event)", () => {
     expect(asClaudeStreamEvent({ type: "system", subtype: "init", session_id: "s" })?.type).toBe("system");
     expect(asClaudeStreamEvent({ type: "assistant", message: { id: "m" } })?.type).toBe("assistant");
     expect(asClaudeStreamEvent({ type: "user" })?.type).toBe("user");
     expect(asClaudeStreamEvent({ type: "result", total_cost_usd: 0.1 })?.type).toBe("result");
+    expect(asClaudeStreamEvent({ type: "tool_progress", tool_name: "Bash", elapsed_time_seconds: 30 })?.type).toBe(
+      "tool_progress",
+    );
+    expect(
+      asClaudeStreamEvent({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning" } })?.type,
+    ).toBe("rate_limit_event");
   });
 
   it("returns null for unknown / non-object", () => {

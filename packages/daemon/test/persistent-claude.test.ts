@@ -238,20 +238,27 @@ describe("PersistentClaude", () => {
     d.stop();
   });
 
-  it("A7.6：未知类型 tool_progress 心跳同样续命沉默超时（Claude Code 2.1.274 实测约 30s 一次）", async () => {
+  it("A7.6 / P1-8：未知心跳类型与已建模 tool_progress 均续命沉默超时，前者不进观察、后者进 onStreamEvent", async () => {
     const onStreamEvent = vi.fn();
     const d = makeDriver({ turnTimeoutMs: 40, onStreamEvent });
     const p1 = d.send("m1");
     await flush(20);
-    // 每 ~20ms 一个 tool_progress 心跳，跨 >80ms（>2 个超时窗口）——
-    // 计时器在 asClaudeStreamEvent 收窄之前重置，未知心跳类型也续命
-    for (let i = 0; i < 5; i++) {
-      emitLine(lastProc(), { type: "tool_progress", heartbeat: true, elapsed_time_seconds: i });
+    // 每 ~20ms 一个未知 JSON 心跳，跨 >80ms（>2 个超时窗口）——计时器在收窄之前重置
+    for (let i = 0; i < 4; i++) {
+      emitLine(lastProc(), { type: "mystery_heartbeat", seq: i });
       await flush(20);
     }
     expect(lastProc().kill).not.toHaveBeenCalled();
     // 未知类型不进 onStreamEvent 观察旁路（收窄后丢弃），但回合仍被续命
     expect(onStreamEvent).not.toHaveBeenCalled();
+    // P1-8：tool_progress 已纳入联合——既续命又进 onStreamEvent
+    emitLine(lastProc(), { type: "tool_progress", tool_name: "Bash", elapsed_time_seconds: 30 });
+    await flush(20);
+    expect(lastProc().kill).not.toHaveBeenCalled();
+    expect(onStreamEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "tool_progress", tool_name: "Bash", elapsed_time_seconds: 30 }),
+      undefined,
+    );
     emitLine(lastProc(), { type: "result" });
     await expect(p1).resolves.toBeUndefined();
     d.stop();
@@ -840,5 +847,40 @@ describe("P0-2：control 协议（can_use_tool / AskUserQuestion / interrupt / �
     });
     emitLine(lastProc(), { type: "result", subtype: "success" });
     await expect(p).resolves.toEqual({});
+  });
+
+  it("P1-8：SLOCK_FORWARD_SUBAGENT_TEXT=1 / SLOCK_INCLUDE_HOOK_EVENTS=1 按需追加观察级旗标", async () => {
+    const prevSub = process.env.SLOCK_FORWARD_SUBAGENT_TEXT;
+    const prevHook = process.env.SLOCK_INCLUDE_HOOK_EVENTS;
+    try {
+      delete process.env.SLOCK_FORWARD_SUBAGENT_TEXT;
+      delete process.env.SLOCK_INCLUDE_HOOK_EVENTS;
+      const d1 = makeDriver();
+      const p1 = d1.sendTurn("t1");
+      await flush(15);
+      const args1 = spawnArgvText(0);
+      expect(args1).not.toContain("--forward-subagent-text");
+      expect(args1).not.toContain("--include-hook-events");
+      emitLine(lastProc(), { type: "result", subtype: "success" });
+      await p1;
+      d1.stop();
+
+      process.env.SLOCK_FORWARD_SUBAGENT_TEXT = "1";
+      process.env.SLOCK_INCLUDE_HOOK_EVENTS = "1";
+      const d2 = makeDriver();
+      const p2 = d2.sendTurn("t2");
+      await flush(15);
+      const args2 = spawnArgvText(1);
+      expect(args2).toContain("--forward-subagent-text");
+      expect(args2).toContain("--include-hook-events");
+      emitLine(lastProc(), { type: "result", subtype: "success" });
+      await p2;
+      d2.stop();
+    } finally {
+      if (prevSub === undefined) delete process.env.SLOCK_FORWARD_SUBAGENT_TEXT;
+      else process.env.SLOCK_FORWARD_SUBAGENT_TEXT = prevSub;
+      if (prevHook === undefined) delete process.env.SLOCK_INCLUDE_HOOK_EVENTS;
+      else process.env.SLOCK_INCLUDE_HOOK_EVENTS = prevHook;
+    }
   });
 });

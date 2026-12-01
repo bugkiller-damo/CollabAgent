@@ -70,7 +70,15 @@ export const streamEventToFrames = (
   switch (ev?.type) {
     case "session":
       if (ev.subtype === "init") {
-        push("system", null, { text: `session ${ev.sessionRef ?? "?"} (model=${ev.model ?? "?"})` });
+        const meta = ev.metadata;
+        const extra = [
+          meta?.permissionMode ? `perm=${meta.permissionMode}` : null,
+          meta?.toolCount != null ? `tools=${meta.toolCount}` : null,
+          meta?.mcpTotal != null ? `mcp=${meta.mcpConnected ?? 0}/${meta.mcpTotal}` : null,
+          meta?.apiKeySource ? `auth=${meta.apiKeySource}` : null,
+        ].filter(Boolean);
+        const suffix = extra.length > 0 ? `, ${extra.join(", ")}` : "";
+        push("system", null, { text: `session ${ev.sessionRef ?? "?"} (model=${ev.model ?? "?"}${suffix})` });
       }
       break;
     case "text":

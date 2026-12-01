@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { readClaudeInitSnapshot } from "../src/claude-init-snapshot.js";
 
 /**
  * Phase 0：Claude runtime driver 适配器单测。
@@ -573,5 +574,136 @@ describe("createClaudeRuntimeDriver", () => {
       { type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } },
       { type: "text", text: "describe image" },
     ]);
+  });
+
+  it("P1-8：init 元数据落盘快照 + permission_denials / compact_boundary / tool_progress / api_retry / rate_limit / hook 归一化", () => {
+    const n = createClaudeEventNormalizer();
+
+    // 1. init 全字段落盘快照并附带 metadata
+    const initEvs = n.normalize("obs-agent", {
+      type: "system",
+      subtype: "init",
+      session_id: "sess-obs-1",
+      model: "claude-sonnet-4-6",
+      cwd: "D:/repo",
+      claude_code_version: "2.1.333",
+      permissionMode: "default",
+      apiKeySource: "ANTHROPIC_API_KEY",
+      tools: ["Read", "Write", "Bash"],
+      mcp_servers: [
+        { name: "slock", status: "connected", source: "dynamic" },
+        { name: "figma", status: "failed" },
+      ],
+      slash_commands: ["compact", "clear"],
+      skills: ["tdd"],
+      agents: ["Explore"],
+    });
+    expect(initEvs).toEqual([
+      {
+        type: "session",
+        subtype: "init",
+        sessionRef: "sess-obs-1",
+        model: "claude-sonnet-4-6",
+        metadata: {
+          permissionMode: "default",
+          apiKeySource: "ANTHROPIC_API_KEY",
+          toolCount: 3,
+          mcpConnected: 1,
+          mcpTotal: 2,
+          slashCommandCount: 2,
+        },
+      },
+    ]);
+    const snap = readClaudeInitSnapshot("obs-agent");
+    expect(snap).toMatchObject({
+      agentName: "obs-agent",
+      sessionId: "sess-obs-1",
+      version: "2.1.333",
+      permissionMode: "default",
+      apiKeySource: "ANTHROPIC_API_KEY",
+      tools: ["Read", "Write", "Bash"],
+      mcpServers: [
+        { name: "slock", status: "connected", source: "dynamic" },
+        { name: "figma", status: "failed" },
+      ],
+      slashCommands: ["compact", "clear"],
+      skills: ["tdd"],
+      agents: ["Explore"],
+    });
+
+    // 2. compact_boundary / permission_denied / api_retry / hook_response
+    expect(
+      n.normalize("obs-agent", {
+        type: "system",
+        subtype: "compact_boundary",
+        compact_metadata: { trigger: "manual", pre_tokens: 18400 },
+      }),
+    ).toEqual([{ type: "progress", message: "🗜️ 上下文已压缩（trigger=manual, pre_tokens=18400）" }]);
+
+    expect(
+      n.normalize("obs-agent", {
+        type: "system",
+        subtype: "permission_denied",
+        tool_name: "Write",
+        decision_reason: "not in allowedTools",
+      }),
+    ).toEqual([{ type: "warning", code: "permission_denied", message: "工具权限被拒：Write（not in allowedTools）" }]);
+
+    expect(
+      n.normalize("obs-agent", {
+        type: "system",
+        subtype: "api_retry",
+        attempt: 2,
+        max_retries: 10,
+        error_status: 429,
+        retry_delay_ms: 1500,
+      }),
+    ).toEqual([
+      { type: "warning", code: "api_retry", message: "上游 API 重试（第 2/10 次，HTTP 429，1500ms 后重试）" },
+    ]);
+
+    expect(
+      n.normalize("obs-agent", {
+        type: "system",
+        subtype: "hook_response",
+        hook_event: "PreToolUse",
+        hook_name: "GateGuard",
+        outcome: "blocked",
+        stderr: "rm -rf forbidden",
+      }),
+    ).toEqual([
+      { type: "warning", code: "hook_blocked", message: "Hook PreToolUse:GateGuard (blocked) — rm -rf forbidden" },
+    ]);
+
+    // 3. tool_progress & rate_limit_event
+    expect(n.normalize("obs-agent", { type: "tool_progress", tool_name: "Bash", elapsed_time_seconds: 30.2 })).toEqual([
+      { type: "progress", message: "⏳ Bash 执行中（已耗时 30s）" },
+    ]);
+    expect(n.normalize("obs-agent", { type: "rate_limit_event", rate_limit_info: { status: "allowed" } })).toEqual([]);
+    expect(
+      n.normalize("obs-agent", {
+        type: "rate_limit_event",
+        rate_limit_info: { status: "allowed_warning", rateLimitType: "five_hour" },
+      }),
+    ).toEqual([{ type: "warning", code: "rate_limit", message: "上游限流提示（status=allowed_warning, five_hour）" }]);
+
+    // 4. result.permission_denials → warning 在 turn.end 之前
+    const resEvs = n.normalize("obs-agent", {
+      type: "result",
+      subtype: "success",
+      total_cost_usd: 0.02,
+      permission_denials: [
+        { tool_name: "Write", tool_use_id: "tu1" },
+        { tool_name: "Bash", tool_use_id: "tu2" },
+        { tool_name: "Write", tool_use_id: "tu3" },
+      ],
+    });
+    expect(resEvs).toHaveLength(2);
+    expect(resEvs[0]).toEqual({
+      type: "warning",
+      code: "permission_denials",
+      message: "本回合有 3 次工具调用被权限拦截：Write, Bash",
+    });
+    expect(resEvs[1]).toMatchObject({ type: "turn.end", status: "success" });
   });
 });

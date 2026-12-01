@@ -252,6 +252,10 @@ export class PersistentClaude {
     if (this.opts.mcpConfigFile) args.push(`--mcp-config=${this.opts.mcpConfigFile}`);
     for (const d of this.opts.addDirs ?? []) args.push(`--add-dir=${d}`);
     if (this.opts.effort) args.push("--effort", this.opts.effort);
+    // P1-8：观察级开关——按需透出子代理文本/思考流与用户 hook 生命周期事件（2.1.333 --help 实证）
+    const obsCfg = loadDaemonEnv();
+    if (obsCfg.forwardSubagentText) args.push("--forward-subagent-text");
+    if (obsCfg.includeHookEvents) args.push("--include-hook-events");
     // A1.1：沿用 agent-runtime-spawn.ts 的保守校验，防注入/坏值。
     const configuredModel = this.opts.model;
     if (configuredModel && /^[a-z0-9._-]+$/i.test(configuredModel)) {

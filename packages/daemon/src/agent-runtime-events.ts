@@ -42,8 +42,17 @@ export interface AgentRuntimeInterrupt {
   options?: SarpInterruptOptions;
 }
 
+export interface AgentSessionInitMetadata {
+  permissionMode?: string;
+  apiKeySource?: string;
+  toolCount?: number;
+  mcpConnected?: number;
+  mcpTotal?: number;
+  slashCommandCount?: number;
+}
+
 export type AgentRuntimeEvent =
-  | { type: "session"; subtype?: string; sessionRef?: string; model?: string }
+  | { type: "session"; subtype?: string; sessionRef?: string; model?: string; metadata?: AgentSessionInitMetadata }
   | { type: "text"; turnId?: string; text: string }
   | { type: "thinking"; turnId?: string; text: string }
   | {

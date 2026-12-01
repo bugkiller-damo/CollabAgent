@@ -1,5 +1,5 @@
 import type { CostGateDecision, ICostTracker } from "./agent-cost-tracker.js";
-import { type createSeqAllocator, type ObservationBus, streamEventToFrames } from "./agent-observation.js";
+import { type createSeqAllocator, type ObservationBus, renderFrame, streamEventToFrames } from "./agent-observation.js";
 import { createProgressTurn, type ProgressTurn } from "./agent-progress.js";
 import type { AgentRuntimeEvent } from "./agent-runtime-events.js";
 import type { IAgentStateMachine } from "./agent-runtime-state.js";
@@ -8,6 +8,7 @@ import type { IThreadSessionStore } from "./agent-thread-sessions.js";
 import { loadDaemonEnv } from "./config.js";
 import { errMessage } from "./errors.js";
 import type { IIdleReclaimer } from "./idle-reclaimer.js";
+import { appendHeadlessTurnLog } from "./terminal-log.js";
 
 /** 回复守卫追问前缀：isNudge 防止追问本身再触发追问 */
 export const REPLY_GUARD_PREFIX = "[slock-reply-guard]";
@@ -52,6 +53,8 @@ export interface StreamTurnHandlerOpts {
   resolveAgentId: (agentName: string) => string | null;
   /** 回复守卫追问：由 createDispatch 晚绑定到 dispatchToAgent，避免循环定义 */
   nudge: (agentName: string, channel: string, msg: string) => void;
+  /** P1-8：headless 回合 transcript 落盘回调（默认 observationBus 存在时写入 terminal-log） */
+  appendTurnLog?: (agentName: string, turnSummary: string, transcript: string) => void;
 }
 
 export const isSendToolFrame = (frame: { payload: { toolName?: string; text?: string } }): boolean => {
@@ -183,12 +186,26 @@ export const createStreamTurnHandler = (
     nudge,
   } = opts;
   const { transitionState } = stateMachine;
+  // P1-8：按 agent 暂存当前回合的渲染行，turn.end 时一次性落盘 terminal-log（上限 500 行防大回合占内存）
+  const turnLogLines = new Map<string, string[]>();
+  const flushTurnLog = opts.appendTurnLog ?? (observationBus ? appendHeadlessTurnLog : undefined);
+  const MAX_TURN_LOG_LINES = 500;
 
   return (agentName: string, ev: AgentRuntimeEvent): void => {
     // A8：观察帧发布受 observationBus 节制（可选 UI 旁路），但守卫簿记 /
     // 工具审计 / 进度更新无条件执行——审计边界不随围观 UI 缺席而消失。
+    let lastTurnEndSummary: string | undefined;
     for (const frame of streamEventToFrames(agentName, ev, obsSeq)) {
       observationBus?.publish(frame);
+      if (flushTurnLog) {
+        let lines = turnLogLines.get(agentName);
+        if (!lines) {
+          lines = [];
+          turnLogLines.set(agentName, lines);
+        }
+        if (lines.length < MAX_TURN_LOG_LINES) lines.push(renderFrame(frame));
+        if (frame.kind === "turn_end") lastTurnEndSummary = frame.payload.summary ?? ev.type;
+      }
       // 回复守卫：记录本回合出现过发送动作。
       // §7：bridge 的稳定信号是 provider="slock" + operation="send_message"
       // （不依赖工具名字符串）；名称匹配是 claude/Bash 兜底路径。
@@ -263,6 +280,18 @@ export const createStreamTurnHandler = (
           threadSessions?.remember(agentName, tid, ev.sessionRef);
         } catch (err) {
           console.warn(`[Daemon] @${agentName} thread-session remember failed:`, errMessage(err));
+        }
+      }
+    }
+    // P1-8：turn.end 时把本回合观察 transcript 落盘 `.slock/terminal-logs/<agent>.log`
+    if (ev.type === "turn.end" && flushTurnLog) {
+      const lines = turnLogLines.get(agentName);
+      turnLogLines.delete(agentName);
+      if (lines && lines.length > 0) {
+        try {
+          flushTurnLog(agentName, lastTurnEndSummary ?? ev.status, lines.join("\n"));
+        } catch {
+          /* 日志落盘旁路不阻塞主链路 */
         }
       }
     }

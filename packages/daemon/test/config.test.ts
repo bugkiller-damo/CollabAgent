@@ -66,6 +66,8 @@ describe("config / loadDaemonEnv", () => {
     expect(loadDaemonEnv({ SLOCK_USE_PTY: "true" }).usePty).toBe(false);
     expect(loadDaemonEnv({ SLOCK_ONESHOT_CLAUDE: "1" }).oneshotClaude).toBe(true);
     expect(loadDaemonEnv({ SLOCK_ENV_INHERIT: "1" }).envInherit).toBe(true);
+    expect(loadDaemonEnv({ SLOCK_FORWARD_SUBAGENT_TEXT: "1" }).forwardSubagentText).toBe(true);
+    expect(loadDaemonEnv({ SLOCK_INCLUDE_HOOK_EVENTS: "1" }).includeHookEvents).toBe(true);
     expect(loadDaemonEnv({ SLOCK_VERBOSE_PTY: "1" }).verbosePty).toBe(true);
     expect(loadDaemonEnv({ SLOCK_VERBOSE_PTY: "1" }).logPtyBus).toBe(true);
   });
