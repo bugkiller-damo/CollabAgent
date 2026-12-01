@@ -40,6 +40,7 @@ export const DAEMON_ENV_DEFAULTS = {
   replyGuard: true,
   channelProgress: true,
   contextBuilder: true,
+  multimodalAttachments: true,
   sessionResume: true,
   envInherit: false,
   envAllowProvider: null as boolean | null,
@@ -84,6 +85,8 @@ export type DaemonEnv = {
   channelProgress: boolean;
   /** `SLOCK_CONTEXT_BUILDER=0` 关闭线程追问历史注入 */
   contextBuilder: boolean;
+  /** `SLOCK_MULTIMODAL_ATTACHMENTS=0` 关闭 P1-5 多模态图片内联与非图片附件自动下载到 inbox（默认开） */
+  multimodalAttachments: boolean;
   /** `SLOCK_SESSION_RESUME=0` 关闭 `--resume`（PTY 与 headless persistent 共用；捕获仍开） */
   sessionResume: boolean;
   /** `SLOCK_ENV_INHERIT=1`：子进程全量继承 daemon env（排障回退） */
@@ -213,6 +216,7 @@ export const loadDaemonEnv = (env: NodeJS.ProcessEnv = process.env): DaemonEnv =
     replyGuard: env.SLOCK_REPLY_GUARD !== "0",
     channelProgress: env.SLOCK_CHANNEL_PROGRESS !== "0",
     contextBuilder: env.SLOCK_CONTEXT_BUILDER !== "0",
+    multimodalAttachments: env.SLOCK_MULTIMODAL_ATTACHMENTS !== "0",
     sessionResume: env.SLOCK_SESSION_RESUME !== "0",
     envInherit: env.SLOCK_ENV_INHERIT === "1",
     envAllowProvider: parseOptionalBool(env.SLOCK_ENV_ALLOW_PROVIDER),

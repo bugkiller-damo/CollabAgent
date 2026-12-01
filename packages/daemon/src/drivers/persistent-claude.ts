@@ -4,6 +4,7 @@ import type { ClaudePermissionMode } from "@collabagent/shared";
 import { applyAgentEnv, resolveClaudeEnvOptions } from "../agent-env-whitelist.js";
 import type { CancelTurnResult } from "../agent-runtime-driver.js";
 import { isValidSessionId } from "../agent-sessions.js";
+import type { ClaudeUserContent } from "../claude-attachments.js";
 import { asClaudeStreamEvent, type ClaudeStreamEvent, isPlainObject } from "../claude-stream.js";
 import { recordObservedMcpServers } from "../claude-user-mcp.js";
 import { getClaudePermissionArgs } from "../command-presets.js";
@@ -115,7 +116,7 @@ export interface PersistentClaudeOpts {
 // 常驻的交互式 Claude 进程（--input-format stream-json）。
 // 进程保持温热，逐条把用户消息写入 stdin，避免每条消息冷启动。串行执行（一回合结束再发下一条）。
 interface QueuedTurn {
-  text: string;
+  content: ClaudeUserContent;
   resolve: (outcome: PersistentTurnOutcome) => void;
   reject: (err: Error) => void;
   /** 回合进入 in-flight 时绑定的进程代次；排队中为 undefined。 */
@@ -523,14 +524,15 @@ export class PersistentClaude {
 
   // 入队一条用户消息（串行执行）。返回回合级 Promise：
   // result 事件 → resolve；进程 mid-turn 退出 / spawn 失败 → reject（供 A1 队列重试）。
-  send(userText: string): Promise<void> {
-    return this.sendTurn(userText).then(() => undefined);
+  // P1-5：支持纯文本或 content 块数组（含 base64 image block）。
+  send(userContent: ClaudeUserContent): Promise<void> {
+    return this.sendTurn(userContent).then(() => undefined);
   }
 
-  /** P0-2：回合级发送并携带完整终态元数据（cancelled=true 供 claude-runtime 映射 status="cancelled"） */
-  sendTurn(userText: string): Promise<PersistentTurnOutcome> {
+  /** P0-2 / P1-5：回合级发送并携带完整终态元数据（cancelled=true 供 claude-runtime 映射 status="cancelled"） */
+  sendTurn(userContent: ClaudeUserContent): Promise<PersistentTurnOutcome> {
     return new Promise<PersistentTurnOutcome>((resolve, reject) => {
-      this.queue.push({ text: userText, resolve, reject });
+      this.queue.push({ content: userContent, resolve, reject });
       this.pump();
     });
   }
@@ -669,7 +671,7 @@ export class PersistentClaude {
     this.busy = true;
     next.gen = this.procGen;
     this.activeTurn = next;
-    const payload = JSON.stringify({ type: "user", message: { role: "user", content: next.text } }) + "\n";
+    const payload = JSON.stringify({ type: "user", message: { role: "user", content: next.content } }) + "\n";
     stdin.write(payload);
     this.armTurnTimer();
   }

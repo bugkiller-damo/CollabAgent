@@ -13,6 +13,7 @@
 import type { ClaudePermissionMode } from "@collabagent/shared";
 import type { DispatchKind } from "./agent-dispatch-queue.js";
 import type { AgentRuntimeEvent, AgentRuntimeInterrupt, AgentRuntimeUsage } from "./agent-runtime-events.js";
+import type { ClaudeImageBlock } from "./claude-attachments.js";
 import { DispatchError } from "./errors.js";
 import type { SarpInterruptOptions, SarpResumeDecision, SarpTurnMessage } from "./sarp-protocol.js";
 
@@ -46,9 +47,11 @@ export interface AgentTurnRequest {
   /**
    * WP7：触发本回合的人类消息原文与结构化附件（队列合并批次已按
    * "\n\n" 拼接 text、顺序拼接 attachments）。仅人类消息来源的批次
-   * 携带；reminder/triage/nudge 等缺省。Claude driver 忽略。
+   * 携带；reminder/triage/nudge 等缺省。
    */
   message?: SarpTurnMessage;
+  /** P1-5：已下载转码的 base64 图片块（Claude persistent stream-json 经 content 块数组直传；bridge 忽略） */
+  imageBlocks?: ClaudeImageBlock[];
   /**
    * WP7：平台注入的会话历史信封文本（与 prompt 内嵌历史同源）。
    * 仅 bridge 回合填充——Claude 的 prompt 已包含历史，无需重复下发。

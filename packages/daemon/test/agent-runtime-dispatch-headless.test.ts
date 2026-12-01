@@ -804,4 +804,103 @@ describe("批次 C：bridge MCP allowlist / 诊断打点 / interrupt 上下文�
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("P1-5：Claude headless 附件解析——图片进 content 块数组、非图片落 workspace/inbox/；SLOCK_MULTIMODAL_ATTACHMENTS=0 可关", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "slock-dispatch-p15-"));
+    const prevStateDir = process.env.SLOCK_STATE_DIR;
+    const prevFlag = process.env.SLOCK_MULTIMODAL_ATTACHMENTS;
+    process.env.SLOCK_STATE_DIR = dir;
+    try {
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64",
+      );
+      const fetchAttachment = vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/img1")) {
+          return new Response(tinyPng, { status: 200, headers: { "content-type": "image/png" } });
+        }
+        return new Response(Buffer.from("hello csv"), { status: 200, headers: { "content-type": "text/csv" } });
+      }) as unknown as typeof fetch;
+
+      await dispatchHeadlessTurn(
+        makeOpts({
+          userMsg: "分析下截图和数据",
+          fetchAttachment,
+          turn: {
+            turnId: "turn-p15",
+            conversationId: "slock:v1:id-alice:channel:general",
+            attempt: 1,
+            message: {
+              text: "分析下截图和数据",
+              sender: "bob",
+              attachments: [
+                {
+                  id: "img1",
+                  filename: "screen.png",
+                  mimeType: "image/png",
+                  sizeBytes: tinyPng.byteLength,
+                  url: "/api/attachments/img1",
+                },
+                {
+                  id: "csv1",
+                  filename: "data.csv",
+                  mimeType: "text/csv",
+                  sizeBytes: 9,
+                  url: "/api/attachments/csv1",
+                },
+              ],
+            },
+          },
+        }),
+      );
+
+      expect(fetchAttachment).toHaveBeenCalledTimes(2);
+      const sentContent = FakePersistentClaude.instances[0]!.sent[0] as unknown as Array<Record<string, unknown>>;
+      expect(Array.isArray(sentContent)).toBe(true);
+      expect(sentContent[0]).toEqual({
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: tinyPng.toString("base64") },
+      });
+      expect(String(sentContent[1]?.text)).toContain("[本地附件已下载] data.csv（text/csv）→");
+      expect(String(sentContent[1]?.text)).toContain("csv1-data.csv");
+
+      // SLOCK_MULTIMODAL_ATTACHMENTS=0 时跳过下载，保持纯字符串
+      FakePersistentClaude.reset();
+      fetchAttachment.mockClear();
+      process.env.SLOCK_MULTIMODAL_ATTACHMENTS = "0";
+      await dispatchHeadlessTurn(
+        makeOpts({
+          userMsg: "纯文本",
+          fetchAttachment,
+          turn: {
+            turnId: "turn-p15-off",
+            conversationId: "slock:v1:id-alice:channel:general",
+            attempt: 1,
+            message: {
+              text: "纯文本",
+              sender: "bob",
+              attachments: [
+                {
+                  id: "img1",
+                  filename: "screen.png",
+                  mimeType: "image/png",
+                  sizeBytes: 10,
+                  url: "/api/attachments/img1",
+                },
+              ],
+            },
+          },
+        }),
+      );
+      expect(fetchAttachment).not.toHaveBeenCalled();
+      expect(FakePersistentClaude.instances[0]!.sent[0]).toBe("纯文本");
+    } finally {
+      if (prevStateDir === undefined) delete process.env.SLOCK_STATE_DIR;
+      else process.env.SLOCK_STATE_DIR = prevStateDir;
+      if (prevFlag === undefined) delete process.env.SLOCK_MULTIMODAL_ATTACHMENTS;
+      else process.env.SLOCK_MULTIMODAL_ATTACHMENTS = prevFlag;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

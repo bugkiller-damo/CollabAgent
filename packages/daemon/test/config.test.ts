@@ -74,6 +74,7 @@ describe("config / loadDaemonEnv", () => {
     expect(loadDaemonEnv({ SLOCK_REPLY_GUARD: "0" }).replyGuard).toBe(false);
     expect(loadDaemonEnv({ SLOCK_CHANNEL_PROGRESS: "0" }).channelProgress).toBe(false);
     expect(loadDaemonEnv({ SLOCK_CONTEXT_BUILDER: "0" }).contextBuilder).toBe(false);
+    expect(loadDaemonEnv({ SLOCK_MULTIMODAL_ATTACHMENTS: "0" }).multimodalAttachments).toBe(false);
     expect(loadDaemonEnv({ SLOCK_SESSION_RESUME: "0" }).sessionResume).toBe(false);
     expect(loadDaemonEnv({ SLOCK_VERBOSE_PTY: "0" }).logPtyBus).toBe(false);
     expect(loadDaemonEnv({ SLOCK_VERBOSE_PTY: "0" }).verbosePty).toBe(false);

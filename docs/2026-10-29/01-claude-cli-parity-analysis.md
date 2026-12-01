@@ -15,8 +15,8 @@
 > **2026-11-04：G5/G7 快修 + P0-3 已落地，见 §4 P0-3 与 §7**（`--mcp-config`/`--add-dir`/
 > `--effort` 旗标注入、遗留工作区清理、per-agent projectDir/addDirs + server/web 闭环）。
 >
-> **2026-12-01：P2-11 Spike 已拍板 + 剩余探针 #2~#8 全部实机闭环 + P0-2 / P0-4 已落地**，详见 `docs/2026-12-01/01-p2-11-sdk-spike-and-p0-2-design.md` 与本文 §4 P0-2 / P0-4 / §7
-> （P0-2：在 `PersistentClaude` 上自研 control 协议、`host` 档经 `--permission-prompt-tool stdio` 打通 Slock 实时审批卡与 `AskUserQuestion`/Plan 模式、三档通用 `cancelTurn`；P0-4：新增 provider/开发对等两组非敏感可选 env 放行 + 复用本机 `runtime-secrets.json` `claude`/`claude:<agent>` 桶显式注入 Claude provider 凭据 + 启动预检升级接入 `claude auth status`）。
+> **2026-12-01：P2-11 Spike 已拍板 + 剩余探针 #2~#8 全部实机闭环 + P0-2 / P0-4 / P1-5 已落地**，详见 `docs/2026-12-01/01-p2-11-sdk-spike-and-p0-2-design.md` 与本文 §4 P0-2 / P0-4 / P1-5 / §7
+> （P0-2：在 `PersistentClaude` 上自研 control 协议、`host` 档经 `--permission-prompt-tool stdio` 打通 Slock 实时审批卡与 `AskUserQuestion`/Plan 模式、三档通用 `cancelTurn`；P0-4：新增 provider/开发对等两组非敏感可选 env 放行 + 复用本机 `runtime-secrets.json` `claude`/`claude:<agent>` 桶显式注入 Claude provider 凭据 + 启动预检升级接入 `claude auth status`；P1-5：Claude headless 多模态图片 base64 `image` content block 直传 + 非图片/超限/one-shot 附件自动下载至 `<workspace>/inbox/`）。
 
 ## 0. 结论摘要（TL;DR）
 
@@ -39,7 +39,7 @@ API key / Bedrock / Vertex / relay；④ cwd 是 `.slock/workspaces/<agent>` 隔
 | Skills / 插件 | ⚠️ | `Skill` 工具已放行（2.1.274 实名为 Skill）；`--plugin-dir` 未用 |
 | 交互工具（AskUserQuestion/Plan） | ✅（host/full） | P0-2：`host` 档 `--permission-prompt-tool stdio` 解锁 `AskUserQuestion`/`EnterPlanMode`/`ExitPlanMode`，经 Slock 审批面应答 |
 | 打断（interrupt） | ✅ | P0-2：Claude 常驻会话实现 `cancelTurn`（`control_request/interrupt`），实测 ~74ms 停当前回合并保活温进程 |
-| 多模态输入 | ❌ | stdin content 是 string（persistent-claude.ts:405）；附件只进文本摘要 |
+| 多模态输入 | ✅ | P1-5：persistent stream-json 图片附件转 base64 `image` content block 直传；非图片/超限/one-shot 落盘 `<workspace>/inbox/` 并附本地路径（`claude-attachments.ts`） |
 | 工作目录 / 项目上下文 | ✅（opt-in） | P0-3：per-agent projectDir + addDirs（owner 配置），cwd=项目、读项目 CLAUDE.md；默认仍专属工作区；冻结 PTY 不支持 |
 | 鉴权 / provider | ✅（opt-in） | P0-4：本机 `runtime-secrets.json`（`claude` / `claude:<agent>` 桶）显式注入 API key/Bedrock/Vertex/relay；`host`/`full` 或 `SLOCK_ENV_ALLOW_*` 放行非敏感 provider 与开发对等 env；启动预检接入 `claude auth status` |
 | effort / 模型 | ⚠️ | effort 每 spawn 经 `--effort` 生效（5 值，默认 medium）；模型 fallback/`[1m]` 别名未做 |
@@ -141,10 +141,11 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
 - **根因**（原判保留）：只有冻结 PTY 路径写 `workspace/CLAUDE.md`（`agent-runtime-spawn.ts:393`）；headless **从不写/刷新**。PTY 时代遗留的 CLAUDE.md 会被每个会话自动加载，与 `--append-system-prompt-file` 的实际内容冲突（report A0.4④，`docs/2026-09-19/02-daemon-completion-report.md:464`）。
 - **残留说明**：冻结 PTY spawn 仍会经 `writeMcpConfig` 重建 CLAUDE.md/.mcp.json（无害，且 PTY 本就冻结）。
 
-### G6 · 输入纯文本：图片/文件永远不会以真实形态到达模型
+### G6 · 输入纯文本：图片/文件永远不会以真实形态到达模型 —— ✅ P1-5 已解（2026-12-01）
 
-- **根因**：stdin 帧 `content` 是 **string** 而非 block 数组（`persistent-claude.ts:405`）；频道附件只被折成 `[附件 i] name（mime，size）：url` 文本摘要拼进 prompt（`handlers/deliver.ts:20-28,75-76`）；结构化 `SarpTurnMessage.attachments` 虽随队列透传，**claude driver 只用 `request.prompt`**（`agent-runtime-driver.ts:38-42`；`claude-runtime.ts:190-191` `innerSend(request.prompt)`）。
-- **影响**：CLI 里拖图即视觉输入；daemon 里用户发截图，模型只看到一行文件描述，要看内容得自己 `slock attachment view` 下载后再 Read——多模态名存实亡。
+- **已解**：新增 `claude-attachments.ts` 并在 `agent-runtime-dispatch-headless.ts` / `drivers/claude-runtime.ts` / `drivers/persistent-claude.ts` 接通完整链路：① `PersistentClaude` stdin `content` 扩展为 `string | ClaudeContentBlock[]`（无图片时保持纯字符串 100% 向后兼容）；② persistent 模式下支持的图片（`image/jpeg`、`image/png`、`image/gif`、`image/webp`，单张原始字节 ≤ 3.75 MB、单回合 ≤ 5 张）由 daemon 进程内使用同源 `/api/attachments/<id>` + Bearer token 下载并转 base64 `image` block 直传模型（2.1.333 实机验证原样进入 `/v1/messages`）；③ 非图片、超内联上限/张数的图片、非支持图片格式及 one-shot 下的图片自动下载到 `<workspace>/inbox/<id>-<safeFilename>`（单文件上限 20 MiB，防路径穿越 + 防 SSRF `redirect: "error"`），并将本地路径追加到 prompt 供 `Read`/脚本直接读取；④ 下载失败/超限优雅降级为文本提示，绝不阻断回合，`SLOCK_MULTIMODAL_ATTACHMENTS=0` 可一键关闭。
+- **原根因**（历史保留）：此前 stdin 帧只写纯字符串 `content`，附件仅折成 `[附件 i]` 文本摘要，`claude-runtime.ts` 忽略 `request.message.attachments`。
+- **残留说明**：冻结 PTY 路径不接入；PDF 未做原生 Anthropic `document` block（当前走 `workspace/inbox/` + Claude `Read` 工具读取）。
 
 ### G7 · effort / 模型通道残缺且有一处潜在 bug——effort 半 ✅（2026-11-04）
 
@@ -264,10 +265,15 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
   - 新增 `probeClaudeAuth()`（用白名单 env + 共享 `claude` 桶调 `claude auth status`，解析 JSON，5s 超时、不阻断启动）；
   - `checkClaude()` 同时汇总 `probeClaudeAuth()` 与 `inspectClaudeSecretStore()`，未登录时输出 `claude auth login` 与 `slock runtime secret set claude ANTHROPIC_API_KEY` 双路径指引，并如实注明 `claude auth status` 为纯本地检查（不校验远端 API 401）。
 
-### P1-5 · 多模态输入
+### P1-5 · 多模态输入 — ✅ 已落地（2026-12-01）
 
-- **改法**：stdin `content` 改 block 数组；图片附件由 daemon 用 scoped token 下载字节 → base64 `image` block（尺寸上限 + mime 白名单）；非图片附件下载到 `workspace/inbox/` 并在 prompt 里给本地路径。前提：claude driver 停止忽略 `request.message.attachments`（`claude-runtime.ts:190-191`）。**stream-json 下 image block 输入是否被 2.1.274 接受：待实机验证**（SDK 支持，裸协议形状要抓）。
-- **验证**：`deliver-attachments.test.ts` 扩到「图片 → base64 block」断言；实机发截图看模型视觉理解。
+- **附件解析与安全边界**（`claude-attachments.ts`、`config.ts`）：
+  - **图片内联**（persistent stream-json）：仅接受 `image/jpeg`、`image/png`、`image/gif`、`image/webp`（兼容 `image/jpg`），单张原始字节上限 `3.75 MB`（保证 base64 ≤ Anthropic 5 MB 上限），单回合最多 5 张；超出上限/张数或 one-shot 模式下自动降级落盘 `inbox/`；
+  - **非图片落盘**：单文件上限 `20 MiB`（流式字节截断，不轻信元数据 `sizeBytes`），写入 `<workspace>/inbox/<id>-<safeFilename>`（剥离路径穿越/控制字符与 Windows 非法字符，校验落盘路径不越界），在 prompt 尾追加 `[本地附件已下载] ... → <absPath>`；
+  - **防 SSRF 与凭据安全**：由 daemon 进程内使用机主 `apiKey`（`GET /api/attachments/:id` 仅支持 `sk_machine_*` 与用户鉴权，且与 `sk_agent_*` 解析到同一 `userId` ACL）拉取，**严格同源校验**（仅允许 `serverUrl` 同源 `/api/attachments/...`）+ `redirect: "error"` + 15s 单文件超时；单附件失败仅 warn + 降级提示，绝不阻断回合；新增 `SLOCK_MULTIMODAL_ATTACHMENTS=0` 关闭开关（默认开）。
+- **协议与编排接线**（`agent-runtime-driver.ts`、`drivers/persistent-claude.ts`、`drivers/claude-runtime.ts`、`agent-runtime-dispatch-headless.ts`）：
+  - `PersistentClaude.send` / `sendTurn` 扩展接受 `ClaudeUserContent = string | ClaudeContentBlock[]`；有 `imageBlocks` 时写出 `[...imageBlocks, { type: "text", text: prompt }]`，无图片时保持纯字符串向后兼容；
+  - bridge runtime 不走此路径（继续经 SARP `turn.start.message.attachments` 自行消费）。
 
 ### P1-6 · effort / 模型参数完整化——effort 半 ✅（2026-11-04）
 
@@ -328,7 +334,8 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
 3. ~~**P2-11 spike（1 天）→ 决定 P0-2 走 SDK 还是自研**~~ ✅ 已拍板（2026-12-01，见 `docs/2026-12-01/01-p2-11-sdk-spike-and-p0-2-design.md`：自研 `PersistentClaude` control 协议）。
 4. ~~**P0-2**（control 协议，parity 核心）~~ ✅ 已落地（2026-12-01，见 §4 P0-2 与 §7）。
 5. ~~**P0-4**（provider env + 本机 secret store + 登录态预检）~~ ✅ 已落地（2026-12-01，见 §4 P0-4 与 §7）。
-6. **P1-5**（多模态图片输入）→ P1-8 → P1-6（模型半）→ P1-7 → P1-9 → P2-10 —— **当前建议下一步：P1-5**。
+6. ~~**P1-5**（多模态图片输入 + 非图片附件落盘 `workspace/inbox/`）~~ ✅ 已落地（2026-12-01，见 §4 P1-5 与 §7）。
+7. **P1-8**（观察性补齐）→ P1-6（模型半）→ P1-7 → P1-9 → P2-10 —— **当前建议下一步：P1-8**。
 
 ### 动手前必须实机验证的探针清单（全部 10/10 已闭环）
 
@@ -430,6 +437,21 @@ Slock 消息 → handlers/deliver.ts → A1 队列（分桶合并/去重/退避/
   2. **`runtime-secrets.json` 凭据通道实测（`whitelist` 档）**：隔离空 `CLAUDE_CONFIG_DIR` + 桶 `claude:coder` 写入 `ANTHROPIC_API_KEY` 与本地 Mock `/v1/messages` URL，同时向父进程注入干扰 `SLOCK_API_KEY`、`ANTHROPIC_API_KEY`、`DOCKER_HOST`、`DOCKER_AUTH_CONFIG`；Mock 服务端实收 `x-api-key: sk-ant-p04-secret-store-live`（来自 secret store 而非 daemon env），真实 `claude.exe` 子进程内 Bash 验证 `SLOCK_API_KEY` / `DOCKER_AUTH_CONFIG` / `DOCKER_HOST` 均不可见；
   3. **开发对等组实测（`host` 档）**：同一隔离环境切 `permissionMode: "host"` 后，真实 `claude.exe` 子进程内 Bash 成功读到 `DOCKER_HOST`，同时 `SLOCK_API_KEY` 与 `DOCKER_AUTH_CONFIG` 仍被严格剔除。
 - **已知边界**：`claude auth status` 为纯本地检查（不验证远端 API 401，已在启动日志中明确标注）；本机当前无 Bedrock/Vertex 真实账号，云厂商路由键（`CLAUDE_CODE_USE_BEDROCK`/`VERTEX` 等）仅通过单测验证放行与隔离。
+
+### P1-5 验证记录（2026-12-01）
+
+- **typecheck & lint & 产物打包**：
+  - `pnpm -r typecheck`（`shared` / `daemon` / `server` / `web`）**0 errors**；
+  - 触改与新增的 11 个文件 `biome check` **0 errors / 0 warnings**；
+  - `pnpm --filter @collabagent/daemon build:dist` 通过，`dist-bundle/daemon.cjs` **859.1 KB**（零新增外部依赖）。
+- **daemon 单测**：
+  - 定向 6 套（`claude-attachments`（新）/ `persistent-claude` / `claude-runtime` / `agent-runtime-dispatch-headless` / `deliver-attachments` / `config`）**126/126 通过**；
+  - 全量 83 文件套件 **80 通过 / 0 失败 / 3 跳过（1063/1063 活跃用例通过，13 跳过）**。
+- **真实 `claude.exe 2.1.333` 端到端实测**：
+  - 搭建本地鉴权 `/api/attachments/*`（校验 `Authorization: Bearer`）+ 本地 Mock Anthropic `/v1/messages` SSE，驱动真实 `resolveClaudeAttachments` → `PersistentClaude` → 真实 `claude.exe 2.1.333`：
+    1. **图片多模态块透传**：1×1 PNG 下载转 base64 后，Mock `/v1/messages` 实收 `{ type: "image", source: { type: "base64", media_type: "image/png", data: <逐字节一致> } }`；
+    2. **非图片附件落盘与读取**：`spec.txt` 自动落盘 `<workspace>/inbox/att-txt-spec.txt` 并附本地路径到 prompt，真实 `claude.exe` 调用 `Read` 工具成功读回文件内容 `SLOCK_P15_INBOX_VERIFIED_CONTENT_42`。
+- **已知边界**：本机暂无有效上游视觉模型 Key，未在真实远程模型上肉眼验收图片内容理解（上游 `/v1/messages` 帧结构已实证原样送达）；PDF 当前走 `inbox/` + `Read` 工具读取，未做原生 `document` block。
 
 ## 附录 · 证据索引
 

@@ -15,6 +15,7 @@ import { createSessionCostDelta } from "../agent-cost-tracker.js";
 import type { DispatchKind } from "../agent-dispatch-queue.js";
 import type { AgentRuntimeDriver, AgentRuntimeOpenOptions, AgentRuntimeSession } from "../agent-runtime-driver.js";
 import type { AgentRuntimeEvent } from "../agent-runtime-events.js";
+import { buildClaudeUserContent } from "../claude-attachments.js";
 import { claudePrint } from "../claude-print.js";
 import { type ClaudeStreamEvent, isPlainObject } from "../claude-stream.js";
 import { loadDaemonEnv } from "../config.js";
@@ -384,11 +385,12 @@ export const createClaudeRuntimeDriver = (): AgentRuntimeDriver => {
           kind: request.source.kind,
         };
         try {
+          const content = buildClaudeUserContent(request.prompt, request.imageBlocks);
           if (typeof pc.sendTurn === "function") {
-            const out = await pc.sendTurn(request.prompt);
+            const out = await pc.sendTurn(content);
             return out?.cancelled ? { status: "cancelled" } : undefined;
           }
-          await innerSend(request.prompt);
+          await innerSend(content);
           return undefined;
         } finally {
           activeTurnCtx = null;

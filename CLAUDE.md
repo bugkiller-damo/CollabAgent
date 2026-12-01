@@ -18,6 +18,9 @@ messages between them.
 - **headless 为默认**（2026-08-18 起）：`drivers/persistent-claude.ts` 常驻进程 +
   `--input-format/--output-format stream-json`，`result` 事件 = 精确回合边界，
   回合级 Promise + 沉默超时（300s）卡死保护。`SLOCK_ONESHOT_CLAUDE=1` 退到 one-shot。
+  P1-5（2026-12-01）：支持多模态 `content` 块数组——`claude-attachments.ts` 将 jpeg/png/gif/webp
+  图片附件（≤3.75 MB、单回合 ≤5 张）转 base64 `image` block 随 stdin 直传，非图片/超限/one-shot
+  附件下载至 `<workspace>/inbox/` 并附本地路径（严格同源 + `redirect: "error"` 防 SSRF；`SLOCK_MULTIMODAL_ATTACHMENTS=0` 可关）。
 - **PTY 是冻结保留的兜底**（2026-08-20 Step 3）：`SLOCK_USE_PTY=1` 启用（调试/回退用），
   启用时启动日志打 legacy 警告；代码❄️冻结不删（headless 未过长期验证），
   删除评估 2026-09 底，见 tracker Step 3。
@@ -89,7 +92,7 @@ messages between them.
 | 入口 | `index.ts` / `cli.ts`（薄入口）+ `cli/*.ts`（按域） / `daemon-core.ts`（WS + auth）+ `handlers/*`（消息路由，P1.13：`inbound.ts` 归一化） / `config.ts`（P1.10：`SLOCK_*` 统一读取） |
 | 协议类型 | `claude-stream.ts`（stream-json 联合） / `errors.ts`（`errMessage` + P1.14 `DispatchError` 可重试分类） |
 | 运行时编排 | `agent-runtime.ts`（核心）+ `agent-runtime-dispatch.ts`（工厂）+ `agent-runtime-dispatch-{pty,headless,stream}.ts` + `-spawn/-exit/-state/-credentials/-turn-tracker/-terms-dialog.ts` |
-| 驱动 | `drivers/persistent-claude.ts`（默认）/ `claude-print.ts`（one-shot）/ `drivers/probe.ts` |
+| 驱动 | `drivers/persistent-claude.ts`（默认）/ `claude-print.ts`（one-shot）/ `drivers/probe.ts` / `claude-attachments.ts`（P1-5 多模态附件） |
 | bridge runtime（SARP/1） | `agent-runtime-driver.ts`（driver/session 契约，`cancelTurn`）/ `agent-runtime-events.ts`（规范化事件）/ `drivers/jsonl-bridge-runtime.ts`（driver 工厂）/ `drivers/persistent-jsonl-worker.ts`（worker 会话）/ `agent-runtime-manifest.ts` + `runtime-manifest-manager.ts`（本机 manifest+probe+审计+CRUD）/ `agent-runtime-profile.ts`（profile 解析+promptProfile）/ `bridge-turn-prompt.ts`（平台/回合 prompt）/ `agent-runtime-interrupt-store.ts`（pending interrupt+resume token+options）/ `runtime-secret-store.ts`（secretRefs 取值）/ `runtime-probe-snapshot.ts` + `runtime-entrypoint-refresh.ts` + `runtime-diagnostics.ts`（probe 快照/刷新/诊断）/ `agent-conversation-id.ts`（稳定 conversationId）/ `agent-runtime-crash-guard.ts`（熔断）/ `process-tree.ts`（进程树杀）/ `sarp-conformance.ts`（合规 runner）/ `sarp-protocol.ts`（帧类型） |
 | 队列与生命周期 | `agent-dispatch-queue.ts` / `live-run-registry.ts` / `agent-run-store.ts` / `agent-cost-tracker.ts`（D3） / `agent-context-builder.ts`（D1） / `agent-thread-sessions.ts`（D2） / `agent-progress.ts`（D4 进度条） / `idle-reclaimer.ts` / `supervisor.ts` |
 | 安全 | `agent-token-file.ts` / `agent-env-whitelist.ts` / `claude-provider-env.ts`（P0-4） / `command-presets.ts` / `command-resolver.ts` / `auth.ts` / `redact.ts`（P1.15：`sk_agent_/sk_machine_` 出口脱敏） / `private-dir.ts`（P1.15：`.slock` 0700；H6：`slockDir()` 状态树根，可用 `SLOCK_STATE_DIR` 覆盖） |

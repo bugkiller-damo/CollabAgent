@@ -20,6 +20,11 @@ import {
 } from "./agent-startup.js";
 import type { IThreadSessionStore } from "./agent-thread-sessions.js";
 import { writeAgentTokenFile } from "./agent-token-file.js";
+import {
+  appendAttachmentContextToPrompt,
+  type ClaudeImageBlock,
+  resolveClaudeAttachments,
+} from "./claude-attachments.js";
 import { resolveClaudeProviderSecrets } from "./claude-provider-env.js";
 import { loadDaemonEnv } from "./config.js";
 import { DispatchError, errMessage } from "./errors.js";
@@ -131,6 +136,8 @@ export interface DispatchHeadlessTurnOpts {
   ) => void;
   /** P0-2：挂起的实时审批清理通知 */
   onLiveInterruptCleared?: (agentId: string, interruptId: string) => void;
+  /** P1-5：测试可注入的附件下载 fetch 实现；缺省走全局 fetch */
+  fetchAttachment?: typeof fetch;
 }
 
 /**
@@ -291,7 +298,26 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
     assertLive();
     // A1.3：回合级角色事实（当前频道）。发进 stream-json 的消息用它而非原始
     // userMsg；armTurnGuard 仍看原始文本（isNudge 探测不受影响）。
-    const turnMsg = dispatchContext ? `${userMsg}\n\n${buildRoleContextLine(channelName, dispatchContext)}` : userMsg;
+    let turnMsg = dispatchContext ? `${userMsg}\n\n${buildRoleContextLine(channelName, dispatchContext)}` : userMsg;
+    // P1-5：Claude headless 附件多模态解析——图片（persistent 模式）转 base64 image block
+    // 随 stdin content 数组直传；非图片/超限/one-shot 图片落盘 <workspace>/inbox/ 并附本地路径。
+    // bridge runtime 通过 SARP turn.start.message.attachments 自行消费，此处不介入。
+    let imageBlocks: ClaudeImageBlock[] | undefined;
+    if (!isBridge && envCfg.multimodalAttachments && opts.turn.message?.attachments?.length) {
+      const resolvedAttachments = await resolveClaudeAttachments({
+        attachments: opts.turn.message.attachments,
+        serverUrl: opts.serverUrl,
+        authToken: opts.apiKey,
+        workspaceDir: agentWorkspacePath(agentName),
+        inlineImages: usePersistent,
+        fetchImpl: opts.fetchAttachment,
+      });
+      assertLive();
+      turnMsg = appendAttachmentContextToPrompt(turnMsg, resolvedAttachments);
+      if (resolvedAttachments.imageBlocks.length > 0) {
+        imageBlocks = resolvedAttachments.imageBlocks;
+      }
+    }
 
     // A5：mint / token 文件 / sysprompt / mcp 配置仅 spawn（新进程）时做——
     // 此前每个回合都跑一遍：一趟 mint server 往返 + sysprompt/token/mcp 三次
@@ -570,6 +596,7 @@ export const dispatchHeadlessTurn = async (opts: DispatchHeadlessTurnOpts): Prom
           // WP7：message/contextText/resume.decision 透传——contextText 上游
           // （doDispatch）仅 bridge 回合填充，Claude 分支恒 undefined。
           message: opts.turn.message,
+          imageBlocks,
           contextText: opts.turn.contextText,
           resume: opts.turn.resume,
         };

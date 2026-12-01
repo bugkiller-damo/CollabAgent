@@ -813,4 +813,32 @@ describe("P0-2：control 协议（can_use_tool / AskUserQuestion / interrupt / �
     expect(lastProc().kill).toHaveBeenCalledTimes(1);
     expect(d.alive).toBe(false);
   });
+
+  it("P1-5：sendTurn 支持 content 块数组（image + text），stdin 写出完整多模态 user 帧", async () => {
+    const d = makeDriver();
+    const p = d.sendTurn([
+      {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" },
+      },
+      { type: "text", text: "请分析这张截图" },
+    ]);
+    await flush(15);
+    const written = writtenFrames(lastProc());
+    expect(written[0]).toEqual({
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" },
+          },
+          { type: "text", text: "请分析这张截图" },
+        ],
+      },
+    });
+    emitLine(lastProc(), { type: "result", subtype: "success" });
+    await expect(p).resolves.toEqual({});
+  });
 });

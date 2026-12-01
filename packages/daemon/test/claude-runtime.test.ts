@@ -555,4 +555,23 @@ describe("createClaudeRuntimeDriver", () => {
     await expect(turnP).resolves.toEqual({ status: "cancelled" });
     expect(session.getActiveTurnContext?.()).toBeNull();
   });
+
+  it("P1-5：request.imageBlocks 存在时组装 content 块数组送入 PersistentClaude；缺省保持纯文本", async () => {
+    FakePersistentClaude.reset();
+    const driver = createClaudeRuntimeDriver();
+    const session = driver.openSession(openOpts());
+    const inst = FakePersistentClaude.instances[0]!;
+
+    await session.send(req("plain text"));
+    expect(inst.sent[0]).toBe("plain text");
+
+    await session.send({
+      ...req("describe image"),
+      imageBlocks: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } }],
+    });
+    expect(inst.sent[1]).toEqual([
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } },
+      { type: "text", text: "describe image" },
+    ]);
+  });
 });
